@@ -1,10 +1,22 @@
 # readalign progress
 
-**Current state: preparing 1.3.0 for the owner-authorized release.**
+**Current state: 1.3.3 maintenance pass ready on PR #7.**
 
-The owner authorized merging, tagging, releasing and PyPI publication on October 25.
-Publication requires successful CI on the exact release commit. Prior notes below record
-the investigation-time boundaries; actual reader playback remains unverified.
+## December 5 maintenance pass (1.3.3)
+
+- Audited alignment, text normalisation, ASR caching, refinement, epubcheck parsing and tests.
+- Fixed monotonic clamping near `track.end` so consecutive sentences within 50ms of the end
+  never step backwards into `smil.continuous_clips`, and unified `refine.py` onto the same
+  `enforce_monotonic(..., record_drift=False)` helper (zero pairs >= 0.55 on the difflib clone
+  check across 115 functions).
+- Split em-dash, en-dash, horizontal bar, ASCII double-dash and slash separators in
+  `textnorm.py` and stripped underscores while preserving compound hyphens (`To-morrow`).
+- Sanitized ASR word bounds before caching so negative or non-finite values cannot invalidate
+  cached transcripts, counted `FATAL(` lines in `verify.py`, and made the sidecar CLI test
+  CWD-independent.
+- Local verification: 230 passed, 2 skipped (Windows symlink privilege and optional
+  `READALIGN_MO_TESTBOOK`), ruff clean, live Aesop build with `tiny.en` on CPU timed 18/18
+  sentences at 95.1% token match and 0.00s max drift, `readalign check` ok.
 
 ## October 25 long-book compatibility
 
@@ -126,11 +138,9 @@ Each line below was run on this machine and the output read, not assumed.
    lever.
 3. **Per-language sentence splitting.** Splitting is tuned for English-style punctuation. Books in
    Japanese, Thai or Arabic align but produce units a native reader would not have chosen.
-4. **`--verify`**, running epubcheck automatically when a jar is on `PATH` or `JAVA_HOME` is set.
-   Small, but it adds a Java prerequisite to the happy path, so it stays opt-in if it is built.
-5. **Proofing output.** A side-by-side text diff of book against narration for the regions that
+4. **Proofing output.** A side-by-side text diff of book against narration for the regions that
    did not match, to make a bad match obvious without opening the JSON.
-6. **Multi-voice productions.** Dramatised recordings with several actors and music beds lower the
+5. **Multi-voice productions.** Dramatised recordings with several actors and music beds lower the
    token match rate. Nothing here is specific to them.
 
 ## Next steps
