@@ -88,11 +88,14 @@ def test_sidecar_directory_cannot_contain_protected_paths(tmp_path, monkeypatch,
 
 @pytest.mark.skipif(not has_ffmpeg, reason="ffmpeg is needed")
 def test_no_sidecars_allows_input_in_sidecar_directory(tmp_path):
+    from pathlib import Path
+
     directory = tmp_path / "out-sidecars"
     directory.mkdir()
     epub = build_epub(str(directory / "book.epub"))
     original = (directory / "book.epub").read_bytes()
-    assert main(["build", "--audio", "examples/aesop/aesop-section-37.mp3", "--epub", epub,
+    sample = Path(__file__).resolve().parent.parent / "examples" / "aesop" / "aesop-section-37.mp3"
+    assert main(["build", "--audio", str(sample), "--epub", epub,
                  "--out", str(tmp_path / "out.epub"), "--no-sidecars", "--dry-run"]) == 0
     assert (directory / "book.epub").read_bytes() == original
 

@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.3.3 - 2026-12-05
+
+- Fixed: consecutive aligned sentences clustered within 50ms of a track's end could step
+  backwards during monotonic clamping and fail SMIL clip validation. `enforce_monotonic` now
+  preserves non-decreasing starts and is shared with `--refine`, removing a separate boundary
+  repair path that could produce zero-length or out-of-track spans.
+- Fixed: word normalisation now splits on em-dashes, en-dashes, horizontal bars, ASCII
+  double-dashes and slashes, and strips underscores, so phrases like `dark—the`, `1890–1910`
+  and `and/or` match spoken words while keeping compound hyphens (`To-morrow`) and apostrophes
+  intact.
+- Fixed: ASR word timestamps and probabilities are clamped to finite valid bounds before
+  writing the transcript cache so edge-case model outputs never poison cached entries.
+- Fixed: `--verify` now counts `FATAL(` lines alongside `ERROR(` in epubcheck output.
+- Fixed: the sidecar directory CLI test resolves the bundled Aesop sample relative to the test
+  file instead of the working directory.
+
 ## 1.3.2 - 2026-10-25
 
 - Maintenance: Linux CI installs ffmpeg without optional recommended packages. Package

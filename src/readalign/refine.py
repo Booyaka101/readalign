@@ -11,7 +11,7 @@ never downloaded otherwise.
 
 from __future__ import annotations
 
-from .align import AlignmentResult, TimedSentence
+from .align import AlignmentResult, TimedSentence, enforce_monotonic
 from .audio import SAMPLE_RATE, AudioTrack, read_wav_segment
 from .errors import DependencyError
 from .textnorm import tokenize_words
@@ -151,7 +151,7 @@ def refine(
                 entry.interpolated = False
                 adjusted += 1
 
-    _repair_order(result.timed, by_index)
+    enforce_monotonic(result.timed, tracks, record_drift=False)
     skipped = f", {failed} chunk(s) skipped" if failed else ""
     log(f"  refined {adjusted} sentence boundaries{skipped}")
     return {
@@ -161,15 +161,3 @@ def refine(
         "mean_shift": round(total_shift / adjusted, 3) if adjusted else 0.0,
         "licence": LICENCE_NOTE,
     }
-
-
-def _repair_order(timed: list[TimedSentence], tracks: dict[int, AudioTrack]) -> None:
-    """Keep the sequence monotonic and inside each track after boundaries moved."""
-    previous: float | None = None
-    for entry in timed:
-        track = tracks[entry.track_index]
-        entry.start = min(max(entry.start, track.offset), track.end)
-        entry.end = min(max(entry.end, entry.start + 0.05), track.end)
-        if previous is not None and entry.start < previous:
-            entry.start = min(previous, entry.end - 0.05)
-        previous = entry.end

@@ -136,3 +136,38 @@ def test_unaligned_regions_carry_an_excerpt_of_the_book(tmp_path, monkeypatch):
         _, origins = tokenize_words(sentence.words)
         expected.extend(sentence.words[origin] for origin in origins)
     assert result.unaligned_regions[0]["excerpt"] == " ".join(expected)
+
+
+def test_consecutive_sentences_near_track_end_stay_ordered_for_smil(tmp_path):
+    """Sentences clustered within 50ms of track end must never step backwards."""
+    from readalign.align import TimedSentence, enforce_monotonic
+    from readalign.smil import continuous_clips
+
+    _, sentences = book(tmp_path)
+    tracks = make_tracks([10.0])
+    timed = [
+        TimedSentence(sentences[0], 9.97, 10.0, 1.0, 1),
+        TimedSentence(sentences[1], 9.98, 10.0, 1.0, 1),
+    ]
+    enforce_monotonic(timed, tracks)
+    assert timed[0].start <= timed[1].start < timed[1].end <= tracks[0].end
+    clips = continuous_clips(timed, tracks)
+    assert clips
+    assert all(0.0 <= clip.start < clip.end <= 10.0 for clip in clips)
+
+
+def test_enforce_monotonic_without_drift_repairs_refined_bounds(tmp_path):
+    from readalign.align import TimedSentence, enforce_monotonic
+    from readalign.smil import continuous_clips
+
+    _, sentences = book(tmp_path)
+    tracks = make_tracks([10.0, 10.0])
+    timed = [
+        TimedSentence(sentences[0], -0.2, 0.1, 1.0, 1),
+        TimedSentence(sentences[1], 10.0, 10.2, 1.0, 1),
+        TimedSentence(sentences[2], 9.9, 10.5, 1.0, 2),
+    ]
+    enforce_monotonic(timed, tracks, record_drift=False)
+    assert all(entry.drift == 0.0 and not entry.clamped for entry in timed)
+    clips = continuous_clips(timed, tracks)
+    assert len(clips) == 3

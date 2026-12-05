@@ -197,3 +197,37 @@ def test_a_cache_entry_that_is_old_or_broken(monkeypatch, tmp_path, mangle, cach
     assert info["cached_tracks"] == cached_tracks
     assert [word.text for word in words] == ["hello"]
     assert info["language"] == (None if cached_tracks else "en")
+
+
+def test_transcribe_track_sanitizes_word_bounds_for_cache(monkeypatch, tmp_path):
+    """Negative starts, inverted ends or out-of-range probabilities never poison the cache."""
+    from types import SimpleNamespace
+
+    from readalign import audio
+
+    class FakeModel:
+        def transcribe(self, *_a, **_k):
+            words = [
+                SimpleNamespace(word=" hello ", start=-0.02, end=-0.01, probability=1.05),
+                SimpleNamespace(word="world", start=0.5, end=0.4, probability=-0.1),
+                SimpleNamespace(word="nanword", start=float("nan"), end=1.0, probability=0.9),
+            ]
+            return [SimpleNamespace(words=words)], SimpleNamespace(language="en")
+
+    tracks = one_track(tmp_path)
+    tracks[0].wav_path = str(tmp_path / "part001.wav")
+    monkeypatch.setattr(audio, "plan_windows", lambda track, max_s: [(0.0, track.duration)])
+    monkeypatch.setattr(asr, "read_wav_segment", lambda *_: b"")
+    settings = asr._Settings("tiny", None, True, 5, 3600.0)
+    words = asr._transcribe_track(
+        FakeModel(), tracks[0], 1, settings, before=0.0, total=10.0, started=0.0,
+        log=lambda *_: None,
+    )
+    assert [(w.text, w.start, w.end, w.probability) for w in words] == [
+        ("hello", 0.0, 0.0, 1.0),
+        ("world", 0.5, 0.5, 0.0),
+    ]
+    cache = tmp_path / "cache"
+    asr._store_cached(str(cache), "k", words, "en", log=lambda *_: None)
+    loaded = asr._load_cached(str(cache), "k")
+    assert loaded == (words, "en")
