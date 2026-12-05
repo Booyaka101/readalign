@@ -31,7 +31,7 @@ _ROMAN_VALUES = {"i": 1, "v": 5, "x": 10, "l": 50, "c": 100, "d": 500, "m": 1000
 _ROMAN_RE = re.compile(r"^M{0,4}(CM|CD|D?C{0,3})(XC|XL|L?X{0,3})(IX|IV|V?I{0,3})$")
 _ORDINAL_SUFFIX_RE = re.compile(r"^(\d+)(?:st|nd|rd|th)$")
 _DIGITS_RE = re.compile(r"\d")
-_WORD_SPLIT_RE = re.compile(r"[—–―/]+")  # noqa: RUF001
+_WORD_SPLIT_RE = re.compile(r"[—–―/]+|-{2,}")  # noqa: RUF001
 
 
 def _small_number_words(value: int) -> list[str]:

@@ -21,6 +21,7 @@ from readalign.textnorm import tokenize_word, tokenize_words
         ("I", ["i"]),
         ("—", []),
         ("dark—the", ["dark", "the"]),
+        ("dark--the", ["dark", "the"]),
         ("1890–1910", ["eighteen", "ninety", "nineteen", "ten"]),  # noqa: RUF001
         ("and/or", ["and", "or"]),
         ("_italic_", ["italic"]),
