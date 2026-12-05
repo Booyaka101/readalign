@@ -31,6 +31,7 @@ _ROMAN_VALUES = {"i": 1, "v": 5, "x": 10, "l": 50, "c": 100, "d": 500, "m": 1000
 _ROMAN_RE = re.compile(r"^M{0,4}(CM|CD|D?C{0,3})(XC|XL|L?X{0,3})(IX|IV|V?I{0,3})$")
 _ORDINAL_SUFFIX_RE = re.compile(r"^(\d+)(?:st|nd|rd|th)$")
 _DIGITS_RE = re.compile(r"\d")
+_WORD_SPLIT_RE = re.compile(r"[—–―/]+")  # noqa: RUF001
 
 
 def _small_number_words(value: int) -> list[str]:
@@ -111,9 +112,15 @@ def tokenize_word(raw: str) -> list[str]:
     """Normalise one whitespace-delimited word into zero or more comparison tokens."""
     if not raw:
         return []
+    parts = _WORD_SPLIT_RE.split(raw)
+    if len(parts) > 1:
+        tokens: list[str] = []
+        for part in parts:
+            tokens.extend(tokenize_word(part))
+        return tokens
     # Roman numerals are only recognised as written in the source, before case folding,
     # so that the pronoun "I" and ordinary lowercase words are never rewritten as numbers.
-    stripped = re.sub(r"[^\w]", "", _strip_accents(raw), flags=re.UNICODE)
+    stripped = re.sub(r"[^\w]|_", "", _strip_accents(raw), flags=re.UNICODE)
     if not stripped:
         return []
     if stripped.isupper():

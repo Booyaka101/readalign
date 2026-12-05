@@ -43,8 +43,8 @@ def find_epubcheck(explicit: str | None) -> str:
 
 
 def parse_epubcheck(output: str) -> tuple[int, int]:
-    """Count the ERROR and WARNING lines epubcheck prints, whatever its exit code says."""
-    errors = sum(1 for line in output.splitlines() if "ERROR(" in line)
+    """Count the FATAL/ERROR and WARNING lines epubcheck prints, whatever its exit code says."""
+    errors = sum(1 for line in output.splitlines() if "FATAL(" in line or "ERROR(" in line)
     warnings = sum(1 for line in output.splitlines() if "WARNING(" in line)
     return errors, warnings
 

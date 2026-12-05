@@ -136,13 +136,20 @@ def _transcribe_track(model, track, count, settings, *, before, total, started, 
         for segment in segments:
             for word in segment.words or []:
                 text = word.word.strip()
-                if text:
-                    # float() because CTranslate2 hands back numpy scalars, which would
-                    # otherwise travel all the way into the JSON report and fail to encode.
-                    words.append(
-                        Word(text, start + float(word.start), start + float(word.end),
-                             float(word.probability))
-                    )
+                if not text:
+                    continue
+                # float() because CTranslate2 hands back numpy scalars, which would
+                # otherwise travel all the way into the JSON report and fail to encode.
+                word_start = start + float(word.start)
+                word_end = start + float(word.end)
+                probability = float(word.probability)
+                if not (math.isfinite(word_start) and math.isfinite(word_end)
+                        and math.isfinite(probability)):
+                    continue
+                word_start = max(0.0, word_start)
+                word_end = max(word_start, word_end)
+                probability = min(1.0, max(0.0, probability))
+                words.append(Word(text, word_start, word_end, probability))
         settings.language = settings.language or detected.language
         elapsed = time.monotonic() - started
         log(f"      {len(words)} words so far, {_hms(before + end)}/{_hms(total)} "

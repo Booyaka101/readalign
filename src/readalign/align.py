@@ -270,7 +270,7 @@ def align(
         )
 
     _interpolate_gaps(sentences, sentence_spans, timed, tracks, first_match, last_match)
-    _enforce_monotonic(timed, tracks)
+    enforce_monotonic(timed, tracks)
 
     result.timed = [entry for entry in timed if entry is not None]
     result.skipped = [
@@ -326,27 +326,34 @@ def _interpolate_gaps(
         )
 
 
-def _enforce_monotonic(timed: list[TimedSentence | None], tracks: list[AudioTrack]) -> None:
+def enforce_monotonic(
+    timed: list[TimedSentence | None], tracks: list[AudioTrack], *, record_drift: bool = True
+) -> None:
     """Keep clips ordered, inside their own file, and never past the file's real duration.
 
-    How far a start has to be pushed is recorded as drift: a sentence matched to the wrong
-    occurrence of its own words is what makes the order go backwards in the first place.
+    When ``record_drift`` is true, how far a start has to be pushed is recorded as drift: a
+    sentence matched to the wrong occurrence of its own words is what makes the order go
+    backwards in the first place.
     """
     by_track = {track.index: track for track in tracks}
+    previous_start = 0.0
     previous_end = 0.0
     for entry in timed:
         if entry is None:
             continue
         track = by_track[entry.track_index]
         anchored_start = entry.start
-        entry.start = max(entry.start, previous_end)
-        entry.drift = round(max(entry.drift, entry.start - anchored_start), 3)
+        entry.start = max(entry.start, track.offset, previous_end)
+        if record_drift:
+            entry.drift = round(max(entry.drift, entry.start - anchored_start), 3)
         if entry.start >= track.end:
-            entry.start = max(track.offset, track.end - 0.05)
+            entry.start = max(track.offset, previous_start, track.end - 0.05)
         entry.end = max(entry.end, entry.start + 0.05)
         if entry.end > track.end:
             entry.end = track.end
-            entry.clamped = True
+            if record_drift:
+                entry.clamped = True
         if entry.end <= entry.start:
-            entry.start = max(track.offset, entry.end - 0.05)
+            entry.start = max(track.offset, previous_start, entry.end - 0.05)
+        previous_start = entry.start
         previous_end = entry.end

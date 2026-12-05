@@ -15,11 +15,12 @@ has_ffmpeg = shutil.which("ffmpeg") and shutil.which("ffprobe")
 def test_epubcheck_output_is_counted():
     output = (
         "Validating using EPUB version 3.3 ruleset.\n"
+        "FATAL(PKG-001): corrupt package\n"
         "ERROR(RSC-005): something is wrong\n"
         "WARNING(OPF-001): something is odd\n"
-        "Messages: 1 warnings / 1 errors\n"
+        "Messages: 1 fatals / 1 errors / 1 warnings\n"
     )
-    assert verify.parse_epubcheck(output) == (1, 1)
+    assert verify.parse_epubcheck(output) == (2, 1)
     assert verify.parse_epubcheck("") == (0, 0)
 
 
