@@ -250,11 +250,15 @@ def _valid_chapters(probe: dict | None, duration: float) -> list[Chapter]:
 
 def _segment_title(chapters: list[Chapter], start: float, end: float, index: int) -> str:
     best_title = f"Part {index}"
-    best_overlap = 0.0
+    best_score = (0.0, float("-inf"))
     for chapter in chapters:
         overlap = min(end, chapter.end) - max(start, chapter.start)
-        if overlap > best_overlap:
-            best_overlap = overlap
+        if overlap <= 0:
+            continue
+        # Prefer the narrowest chapter when an enclosing book-level chapter ties on overlap.
+        score = (overlap, -(chapter.end - chapter.start))
+        if score > best_score:
+            best_score = score
             best_title = chapter.title
     return best_title
 
@@ -575,7 +579,8 @@ def _merge_boundaries(
             candidates = [
                 (end - start, (start + end) / 2)
                 for start, end in silences
-                if cursor + max_seconds * 0.5 < (start + end) / 2 < min(target + slack, boundary)
+                if end > start
+                and cursor + max_seconds * 0.5 < (start + end) / 2 < min(target + slack, boundary)
             ]
             cut = max(candidates)[1] if candidates else target
             result.append(cut)

@@ -170,6 +170,29 @@ def test_plan_split_boundaries_filters_degenerate_and_clamps_chapters():
     assert plan_split_boundaries(single, None, 30.0, max_seconds=60.0) == [(0.0, 30.0)]
 
 
+def test_overlapping_and_container_chapters_pick_narrowest_title(monkeypatch, tmp_path):
+    from readalign import audio
+
+    source = tmp_path / "nested.m4a"
+    source.write_bytes(b"x")
+    monkeypatch.setattr(audio, "ffprobe", lambda _path: {
+        "format": {"format_name": "mov,mp4,m4a,3gp,3g2,mj2", "duration": "30"},
+        "streams": [{"codec_type": "audio", "codec_name": "aac"}],
+        "chapters": [
+            {"start_time": "0", "end_time": "30", "tags": {"title": "Full Book"}},
+            {"start_time": "0", "end_time": "10", "tags": {"title": "Chapter 1"}},
+            {"start_time": "10", "end_time": "22", "tags": {"title": "Chapter 2"}},
+            {"start_time": "20", "end_time": "30", "tags": {"title": "Chapter 3"}},
+        ],
+    })
+    planned = audio.plan_tracks([str(source)], split_chapters="always", max_track_minutes=45)
+    assert [(item.start, item.end, item.title) for item in planned] == [
+        (0.0, 10.0, "Chapter 1"),
+        (10.0, 20.0, "Chapter 2"),
+        (20.0, 30.0, "Chapter 3"),
+    ]
+
+
 def test_plan_split_boundaries_subdivides_at_silences_and_respects_zero_max(monkeypatch):
     from readalign import audio
 
