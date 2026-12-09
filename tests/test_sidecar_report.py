@@ -161,6 +161,26 @@ def test_report_counts_and_drift_gate(tmp_path):
     assert payload["drift"]["within_threshold"]
     assert payload["documents_without_overlay"] == []
     assert len(payload["documents"]) == len(package.docs)
+    assert payload["input"]["source_files"] == 1
+    assert payload["input"]["prepared_tracks"] == 1
+
+
+def test_report_counts_distinct_source_files_across_split_tracks(tmp_path):
+    package, result, tracks = prepared(tmp_path)
+    tracks[0].source = "book.m4a"
+    second = replace(tracks[0], index=2, offset=tracks[0].duration, href="audio/part002.m4a")
+    payload = build_report(
+        package, result, [tracks[0], second], document_stats(package, result),
+        output=str(tmp_path / "out.epub"),
+        asr_info={"device": "cpu", "model": "tiny"},
+        drift_threshold=2.5,
+        warnings=[],
+        split_chapters="auto",
+    )
+    assert payload["input"]["source_files"] == 1
+    assert payload["input"]["prepared_tracks"] == 2
+    assert payload["input"]["split_chapters"] == "auto"
+    assert payload["input"]["audio_files"] == ["book.m4a"]
 
 
 def test_report_flags_drift_over_the_threshold(tmp_path):

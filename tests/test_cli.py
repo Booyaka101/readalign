@@ -23,6 +23,28 @@ def test_defaults_match_the_documented_ones():
     assert args.language is None
     assert args.report is None
     assert args.audio_format == "auto"
+    assert args.split_chapters == "auto"
+    assert args.max_track_minutes == 45
+
+
+def test_split_chapters_options_and_validation(tmp_path, capsys):
+    for policy in ("auto", "always", "never"):
+        args = build_parser().parse_args(
+            ["build", "--audio", "a", "--epub", "b", "--out", "c",
+             "--split-chapters", policy, "--max-track-minutes", "0"]
+        )
+        assert args.split_chapters == policy
+        assert args.max_track_minutes == 0
+    with pytest.raises(SystemExit) as error:
+        build_parser().parse_args(
+            ["build", "--audio", "a", "--epub", "b", "--out", "c", "--split-chapters", "bogus"]
+        )
+    assert error.value.code == 2
+    for bad in ("-1", "nan", "inf"):
+        code = main(["build", "--audio", "unused", "--epub", "unused",
+                     "--out", str(tmp_path / "out.epub"), f"--max-track-minutes={bad}"])
+        assert code == 1
+        assert "--max-track-minutes" in capsys.readouterr().err
 
 
 def test_no_sidecars_flag():
@@ -398,3 +420,145 @@ def test_corrupt_zip_member_is_a_readable_check_error(tmp_path, capsys):
     path.write_bytes(data)
     assert main(["check", str(path), "--no-audio-probe"]) == 1
     assert "not a readable EPUB" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("protected", ["ebook", "output", "report"])
+@pytest.mark.parametrize("stage", ["audio", "wav"])
+def test_work_files_cannot_overwrite_protected_paths_when_one_file_splits(
+    tmp_path, monkeypatch, capsys, protected, stage,
+):
+    from readalign import audio
+
+    work = tmp_path / "work"
+    target = work / stage / ("part003.m4a" if stage == "audio" else "part003.wav")
+    target.parent.mkdir(parents=True)
+    epub = build_epub(str(target if protected == "ebook" else tmp_path / "book.epub"))
+    if protected != "ebook":
+        target.write_bytes(b"protected split target")
+    original = target.read_bytes()
+    narration = tmp_path / "narration.m4a"
+    narration.write_bytes(b"input")
+    monkeypatch.setattr(audio, "require_ffmpeg", lambda: None)
+    monkeypatch.setattr(audio, "ffprobe", lambda _path: {
+        "format": {"format_name": "mov,mp4,m4a,3gp,3g2,mj2", "duration": "30"},
+        "streams": [{"codec_type": "audio", "codec_name": "aac"}],
+        "chapters": [
+            {"start_time": "0", "end_time": "10", "tags": {"title": "One"}},
+            {"start_time": "10", "end_time": "20", "tags": {"title": "Two"}},
+            {"start_time": "20", "end_time": "30", "tags": {"title": "Three"}},
+        ],
+    })
+    monkeypatch.setattr(
+        audio, "prepare_tracks", lambda *a, **k: pytest.fail("must refuse before running ffmpeg")
+    )
+    args = ["build", "--audio", str(narration), "--epub", epub, "--out",
+            str(target if protected == "output" else tmp_path / "out.epub"),
+            "--work-dir", str(work)]
+    if protected == "report":
+        args += ["--report", str(target)]
+    assert main(args) == 1
+    assert "overwrite" in capsys.readouterr().err
+    assert target.read_bytes() == original
+
+
+def _write_multichapter_m4a(path, chapter_durations=(3.0, 3.0)):
+    import subprocess
+
+    total = sum(chapter_durations)
+    lines = [";FFMETADATA1"]
+    cursor_ms = 0
+    for index, seconds in enumerate(chapter_durations, start=1):
+        end_ms = cursor_ms + round(seconds * 1000)
+        lines.extend([
+            "[CHAPTER]",
+            "TIMEBASE=1/1000",
+            f"START={cursor_ms}",
+            f"END={end_ms}",
+            f"title=Chapter {index}",
+        ])
+        cursor_ms = end_ms
+    metadata = path.with_suffix(".chapters.txt")
+    metadata.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    subprocess.run([
+        "ffmpeg", "-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i",
+        "anullsrc=r=22050:cl=mono", "-i", str(metadata), "-map_metadata", "1",
+        "-t", str(total), "-c:a", "aac", str(path),
+    ], check=True)
+
+
+@pytest.mark.skipif(not has_ffmpeg, reason="ffmpeg is needed")
+@pytest.mark.parametrize("policy,expected_tracks", [("auto", 3), ("always", 3), ("never", 1)])
+def test_dry_run_respects_split_chapters_policy(tmp_path, capsys, policy, expected_tracks):
+    epub = build_epub(str(tmp_path / "book.epub"))
+    source = tmp_path / "book.m4a"
+    _write_multichapter_m4a(source, (2.0, 2.0, 2.0))
+    out = tmp_path / "out.epub"
+    code = main([
+        "build", "--audio", str(source), "--epub", epub, "--out", str(out),
+        "--split-chapters", policy, "--dry-run",
+    ])
+    output = capsys.readouterr().out
+    assert code == 0
+    if expected_tracks > 1:
+        assert f"{expected_tracks} track(s) from 1 source file(s)" in output
+        assert "part001.m4a (book.m4a: Chapter 1)" in output
+    else:
+        assert "1 file(s)" in output
+    assert not out.exists()
+
+
+@pytest.mark.skipif(not has_ffmpeg, reason="ffmpeg is needed")
+@pytest.mark.parametrize("audio_format", ["auto", "mp3"])
+def test_build_splits_multichapter_m4a_and_passes_check_epub(tmp_path, monkeypatch, audio_format):
+    from conftest import speak
+    from readalign.cli import check_epub
+    from readalign.epub import load_epub
+
+    epub = build_epub(str(tmp_path / "book.epub"))
+    package = load_epub(epub)
+    doc0_words = speak(package.docs[0].sentences, rate=0.2, start=0.2, gap=0.1)
+    doc1_start = doc0_words[-1].end + 2.5
+    doc1_words = speak(package.docs[1].sentences, rate=0.2, start=doc1_start, gap=0.1)
+    words = [*doc0_words, *doc1_words]
+
+    split_at = doc0_words[-1].end + 1.0
+    ch2_len = max(3.0, words[-1].end - split_at + 1.5)
+    audio = tmp_path / "audiobook.m4a"
+    _write_multichapter_m4a(audio, (split_at, ch2_len))
+
+    monkeypatch.setattr(
+        "readalign.asr.transcribe_tracks",
+        lambda *a, **k: (words, {"cached_tracks": 0, "seconds": 0, "device": "test"}),
+    )
+    out = tmp_path / "split.epub"
+    code = main([
+        "build", "--audio", str(audio), "--epub", epub, "--out", str(out),
+        "--audio-format", audio_format, "--split-chapters", "auto",
+    ])
+    assert code == 0
+    findings = check_epub(str(out), probe_audio=True)
+    assert findings["ok"]
+    assert findings["errors"] == []
+
+    suffix = ".mp3" if audio_format == "mp3" else ".m4a"
+    with zipfile.ZipFile(out) as archive:
+        audio_entries = sorted(
+            name for name in archive.namelist()
+            if name.startswith("EPUB/audio/part") and name.endswith(suffix)
+        )
+        assert audio_entries == [f"EPUB/audio/part001{suffix}", f"EPUB/audio/part002{suffix}"]
+        for entry in audio_entries:
+            assert archive.getinfo(entry).compress_type == zipfile.ZIP_STORED
+
+    report = json.loads((tmp_path / "readalign-report.json").read_text(encoding="utf-8"))
+    assert report["split_chapters"] == "auto"
+    assert report["input"]["source_files"] == 1
+    assert report["input"]["prepared_tracks"] == 2
+    assert report["input"]["split_chapters"] == "auto"
+    assert report["asr"]["split_chapters"] == "auto"
+    assert report["input"]["audio_files"] == ["audiobook.m4a"]
+
+    sidecars = json.loads((tmp_path / "split-sidecars" / "align.json").read_text(encoding="utf-8"))
+    assert [row["href"] for row in sidecars["audio"]] == [
+        f"audio/part001{suffix}", f"audio/part002{suffix}",
+    ]

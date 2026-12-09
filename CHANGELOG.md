@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.4.0 - 2026-12-09
+
+- New: `--split-chapters {auto,always,never}` (default `auto`) and `--max-track-minutes N`
+  (default `45`, `0` disables duration splitting when chapters are absent) split monolithic
+  audiobooks into per-chapter or silence-bounded EPUB audio segments (`audio/partNNN.*`).
+- Fixed: `prepare_tracks()` probes each emitted segment's actual container duration so
+  cumulative track offsets match real packet-aligned durations for SMIL continuity and
+  `readalign check`, while stripping stale container chapters (`-map_chapters -1`) on split
+  pieces.
+- Fixed: `--work-dir` collision checks reserve paths across all planned split tracks before
+  writing audio or WAV files, `--dry-run` prints the split track plan, and the JSON report
+  records `split_chapters`, `source_files`, and `prepared_tracks`.
+
 ## 1.3.3 - 2026-12-05
 
 - Fixed: consecutive aligned sentences clustered within 50ms of a track's end could step

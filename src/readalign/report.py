@@ -71,11 +71,13 @@ def build_report(
     asr_info: dict,
     drift_threshold: float,
     warnings: list[str],
+    split_chapters: str | None = None,
     extras: dict | None = None,
 ) -> dict:
     drifts = [entry.drift for entry in result.timed]
     total_sentences = sum(len(doc.sentences) for doc in package.docs)
     max_drift = round(max(drifts, default=0.0), 3)
+    seen_sources = list(dict.fromkeys(track.source for track in tracks))
     return {
         "version": REPORT_VERSION,
         "tool": "readalign",
@@ -84,10 +86,14 @@ def build_report(
             "epub": os.path.abspath(package.source),
             "title": package.title(),
             "epub_version": package.version,
-            "audio_files": [os.path.basename(track.source) for track in tracks],
+            "audio_files": [os.path.basename(source) for source in seen_sources],
+            "source_files": len(seen_sources),
+            "prepared_tracks": len(tracks),
+            **({"split_chapters": split_chapters} if split_chapters is not None else {}),
             "audio_duration": round(sum(track.duration for track in tracks), 3),
             "transcoded": [
-                os.path.basename(track.source) for track in tracks if track.transcoded
+                os.path.basename(source)
+                for source in dict.fromkeys(track.source for track in tracks if track.transcoded)
             ],
         },
         "output": os.path.abspath(output),

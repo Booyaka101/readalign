@@ -64,6 +64,24 @@ class AudioTrack:
         return self.offset + self.duration
 
 
+@dataclass
+class PlannedTrack:
+    """One prepared track planned from a source file before running ffmpeg."""
+
+    index: int
+    source: str
+    probe: dict
+    suffix: str
+    media_type: str
+    transcode: bool
+    start: float = 0.0
+    end: float | None = None
+    title: str | None = None
+    split: bool = False
+    segment_number: int = 1
+    source_total_segments: int = 1
+
+
 def natural_key(name: str) -> tuple:
     """Sort ``track2`` before ``track10``, the way a person names audiobook parts."""
     parts = _NUMBER_RE.split(os.path.basename(name).casefold())
@@ -216,56 +234,192 @@ def _output_plan(path: str, probe: dict, audio_format: str = "auto") -> tuple[st
     return ".m4a", "audio/mp4", True
 
 
+def _valid_chapters(probe: dict | None, duration: float) -> list[Chapter]:
+    if not probe or duration <= 0:
+        return []
+    valid: list[Chapter] = []
+    for chapter in _chapters_from(probe):
+        start = max(0.0, min(duration, chapter.start))
+        end = max(0.0, min(duration, chapter.end))
+        if end - start <= 0.01:
+            continue
+        valid.append(Chapter(start=start, end=end, title=chapter.title))
+    valid.sort(key=lambda chapter: (chapter.start, chapter.end))
+    return valid
+
+
+def _segment_title(chapters: list[Chapter], start: float, end: float, index: int) -> str:
+    best_title = f"Part {index}"
+    best_overlap = 0.0
+    for chapter in chapters:
+        overlap = min(end, chapter.end) - max(start, chapter.start)
+        if overlap > best_overlap:
+            best_overlap = overlap
+            best_title = chapter.title
+    return best_title
+
+
+def plan_tracks(
+    sources: list[str],
+    *,
+    audio_format: str = "auto",
+    split_chapters: str = "auto",
+    max_track_minutes: float = 45.0,
+) -> list[PlannedTrack]:
+    """Probe every source and plan the prepared output tracks and split intervals."""
+    if audio_format not in {"auto", "mp3"}:
+        raise InputError("audio format must be auto or mp3")
+    if split_chapters not in {"auto", "always", "never"}:
+        raise InputError("split chapters policy must be auto, always, or never")
+    if not math.isfinite(max_track_minutes) or max_track_minutes < 0:
+        raise InputError("max track minutes must be finite and non-negative")
+
+    max_seconds = max_track_minutes * 60.0
+    planned: list[PlannedTrack] = []
+    next_index = 1
+    for source in sources:
+        probe = ffprobe(source)
+        _reject_drm(source, probe)
+        suffix, media_type, transcode = _output_plan(source, probe, audio_format)
+        if split_chapters == "never":
+            planned.append(
+                PlannedTrack(
+                    index=next_index,
+                    source=source,
+                    probe=probe,
+                    suffix=suffix,
+                    media_type=media_type,
+                    transcode=transcode,
+                )
+            )
+            next_index += 1
+            continue
+
+        duration = _duration_of(probe, source)
+        valid_chapters = _valid_chapters(probe, duration)
+        should_split = len(valid_chapters) >= 2 or (max_seconds > 0 and duration > max_seconds)
+        intervals = (
+            plan_split_boundaries(
+                probe,
+                source,
+                duration,
+                max_seconds=max_seconds,
+                use_chapters=True,
+                use_silences=True,
+            )
+            if should_split
+            else [(0.0, duration)]
+        )
+        is_split = len(intervals) > 1
+        for segment_number, (start, end) in enumerate(intervals, start=1):
+            title = (
+                _segment_title(valid_chapters, start, end, next_index) if is_split else None
+            )
+            planned.append(
+                PlannedTrack(
+                    index=next_index,
+                    source=source,
+                    probe=probe,
+                    suffix=suffix,
+                    media_type=media_type,
+                    transcode=transcode,
+                    start=start,
+                    end=end,
+                    title=title,
+                    split=is_split,
+                    segment_number=segment_number,
+                    source_total_segments=len(intervals),
+                )
+            )
+            next_index += 1
+    return planned
+
+
 def prepare_tracks(
-    sources: list[str], workdir: str, bitrate: str, log=print, *, audio_format: str = "auto",
+    sources: list[str],
+    workdir: str,
+    bitrate: str,
+    log=print,
+    *,
+    audio_format: str = "auto",
+    split_chapters: str = "never",
+    max_track_minutes: float = 45.0,
+    planned: list[PlannedTrack] | None = None,
 ) -> list[AudioTrack]:
-    """Copy or transcode every source into an EPUB core media type and measure the result.
+    """Copy, transcode, or split every source into EPUB core media types and measure them.
 
     MP3, AAC-in-MP4 and Opus-in-Ogg are core media types in EPUB 3, so they are stream-copied.
     Anything else (FLAC, WAV, ALAC, WMA) is transcoded to AAC, because a reading system is not
     required to play it. Explicit MP3 output avoids AAC/Opus decoder limitations in some readers.
     """
-    if audio_format not in {"auto", "mp3"}:
-        raise InputError("audio format must be auto or mp3")
+    if planned is None:
+        planned = plan_tracks(
+            sources,
+            audio_format=audio_format,
+            split_chapters=split_chapters,
+            max_track_minutes=max_track_minutes,
+        )
     audio_dir = os.path.join(workdir, "audio")
+    for item in planned:
+        target = os.path.join(audio_dir, f"part{item.index:03d}{item.suffix}")
+        if any(same_path(target, original) for original in sources):
+            raise InputError(f"the work directory would overwrite source audio: {target}")
     os.makedirs(audio_dir, exist_ok=True)
     tracks: list[AudioTrack] = []
     offset = 0.0
-    for index, source in enumerate(sources, start=1):
-        probe = ffprobe(source)
-        _reject_drm(source, probe)
-        suffix, media_type, transcode = _output_plan(source, probe, audio_format)
-        target = os.path.join(audio_dir, f"part{index:03d}{suffix}")
-        if any(same_path(target, original) for original in sources):
-            raise InputError(f"the work directory would overwrite source audio: {target}")
-        label = f"[{index}/{len(sources)}] {os.path.basename(source)}"
-        codec_label = "MP3" if suffix == ".mp3" else "AAC"
-        log(f"  {label} -> {'transcoding to ' + codec_label if transcode else 'stream copy'}")
-        command = ["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", source,
-                   "-map", "0:a:0", "-map_chapters", "0", "-vn"]
-        codec = "libmp3lame" if suffix == ".mp3" else "aac"
-        command += ["-c:a", codec, "-b:a", bitrate] if transcode else ["-c:a", "copy"]
-        if suffix == ".m4a":
+    total = len(planned)
+    for item in planned:
+        target = os.path.join(audio_dir, f"part{item.index:03d}{item.suffix}")
+        if item.split:
+            label = (
+                f"[{item.index}/{total}] {os.path.basename(item.source)} "
+                f"({item.segment_number}/{item.source_total_segments}: {item.title})"
+            )
+        else:
+            label = f"[{item.index}/{total}] {os.path.basename(item.source)}"
+        codec_label = "MP3" if item.suffix == ".mp3" else "AAC"
+        mode = "transcoding to " + codec_label if item.transcode else "stream copy"
+        log(f"  {label} -> {mode}")
+        command = ["ffmpeg", "-nostdin", "-v", "error", "-y"]
+        if item.split:
+            command += ["-ss", f"{item.start:.6f}"]
+        command += ["-i", item.source]
+        if item.split and item.end is not None:
+            command += ["-t", f"{item.end - item.start:.6f}"]
+        command += [
+            "-map", "0:a:0", "-map_chapters", "-1" if item.split else "0", "-vn",
+        ]
+        codec = "libmp3lame" if item.suffix == ".mp3" else "aac"
+        command += ["-c:a", codec, "-b:a", bitrate] if item.transcode else ["-c:a", "copy"]
+        if item.split and not item.transcode:
+            command += ["-avoid_negative_ts", "make_zero"]
+        if item.suffix == ".m4a":
             command += ["-movflags", "+faststart"]
-        result = _run([*command, target], f"preparing {source}")
+        result = _run([*command, target], f"preparing {item.source}")
         if result.returncode != 0 or not os.path.exists(target):
             detail = (result.stderr or "").strip().splitlines()
             raise InputError(
-                f"ffmpeg could not prepare {source}: {detail[-1] if detail else 'unknown error'}"
+                f"ffmpeg could not prepare {item.source}: "
+                f"{detail[-1] if detail else 'unknown error'}"
             )
         prepared = ffprobe(target)
         duration = _duration_of(prepared, target)
+        chapters = (
+            [Chapter(start=0.0, end=duration, title=item.title or f"Part {item.index}")]
+            if item.split
+            else (_chapters_from(prepared) or _chapters_from(item.probe))
+        )
         tracks.append(
             AudioTrack(
-                index=index,
-                source=source,
+                index=item.index,
+                source=item.source,
                 path=target,
-                href=f"audio/part{index:03d}{suffix}",
-                media_type=media_type,
+                href=f"audio/part{item.index:03d}{item.suffix}",
+                media_type=item.media_type,
                 duration=duration,
                 offset=offset,
-                chapters=_chapters_from(prepared) or _chapters_from(probe),
-                transcoded=transcode,
+                chapters=chapters,
+                transcoded=item.transcode,
             )
         )
         offset += duration
@@ -329,33 +483,70 @@ def detect_silences(
     return silences
 
 
+def plan_split_boundaries(
+    probe: dict | None,
+    wav_or_source: str | None,
+    duration: float,
+    *,
+    max_seconds: float,
+    use_chapters: bool = True,
+    use_silences: bool = True,
+) -> list[tuple[float, float]]:
+    """Return contiguous ``(start, end)`` intervals covering ``[0.0, duration]``.
+
+    Valid embedded chapters are used when at least two exist. Any span exceeding
+    ``max_seconds`` (when ``max_seconds > 0``) is subdivided at silences near multiples of
+    ``max_seconds``; when fewer than two chapters exist and ``duration > max_seconds``, cuts
+    are placed at silences near ``max_seconds`` multiples.
+    """
+    if duration <= 0:
+        return []
+    valid = _valid_chapters(probe, duration) if use_chapters else []
+    boundaries = (
+        [chapter.start for chapter in valid if 0.0 < chapter.start < duration]
+        if len(valid) >= 2
+        else []
+    )
+    if max_seconds and max_seconds > 0 and not _covers(boundaries, duration, max_seconds):
+        silences = detect_silences(wav_or_source) if (use_silences and wav_or_source) else []
+        boundaries = _merge_boundaries(boundaries, silences, duration, max_seconds)
+
+    intervals: list[tuple[float, float]] = []
+    cursor = 0.0
+    for boundary in [*sorted(boundaries), duration]:
+        if boundary - cursor <= 0.01:
+            continue
+        intervals.append((cursor, boundary))
+        cursor = boundary
+    if intervals and intervals[-1][1] < duration:
+        intervals[-1] = (intervals[-1][0], duration)
+    return intervals or [(0.0, duration)]
+
+
 def plan_windows(track: AudioTrack, max_seconds: float) -> list[tuple[float, float]]:
     """Split a track into recogniser-sized windows that never cut through speech.
 
     Chapter marks are used when the file has them; otherwise the cut lands in the middle of the
     longest silence near the target boundary. This keeps peak memory flat for a 20-hour m4b.
     """
-    duration = track.duration
-    if duration <= max_seconds:
-        return [(0.0, duration)]
-
-    boundaries: list[float] = []
-    if track.chapters:
-        for chapter in track.chapters:
-            if 0.0 < chapter.start < duration:
-                boundaries.append(chapter.start)
-    if not _covers(boundaries, duration, max_seconds):
-        silences = detect_silences(track.wav_path or track.path)
-        boundaries = _merge_boundaries(boundaries, silences, duration, max_seconds)
-
-    windows: list[tuple[float, float]] = []
-    cursor = 0.0
-    for boundary in [*sorted(boundaries), duration]:
-        if boundary - cursor <= 0.01:
-            continue
-        windows.append((cursor, boundary))
-        cursor = boundary
-    return windows or [(0.0, duration)]
+    if track.duration <= max_seconds:
+        return [(0.0, track.duration)]
+    probe = {
+        "chapters": [
+            {
+                "start_time": chapter.start,
+                "end_time": chapter.end,
+                "tags": {"title": chapter.title},
+            }
+            for chapter in track.chapters
+        ]
+    }
+    return plan_split_boundaries(
+        probe,
+        track.wav_path or track.path,
+        track.duration,
+        max_seconds=max_seconds,
+    )
 
 
 def _covers(boundaries: list[float], duration: float, max_seconds: float) -> bool:
@@ -377,13 +568,14 @@ def _merge_boundaries(
     cursor = 0.0
     result: list[float] = []
     pending = [*chosen, duration]
+    slack = min(120.0, max_seconds * 0.2)
     for boundary in pending:
         while boundary - cursor > max_seconds:
             target = cursor + max_seconds
             candidates = [
                 (end - start, (start + end) / 2)
                 for start, end in silences
-                if cursor + max_seconds * 0.5 < (start + end) / 2 < min(target + 120.0, boundary)
+                if cursor + max_seconds * 0.5 < (start + end) / 2 < min(target + slack, boundary)
             ]
             cut = max(candidates)[1] if candidates else target
             result.append(cut)

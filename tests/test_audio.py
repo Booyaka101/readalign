@@ -6,12 +6,16 @@ import subprocess
 import pytest
 
 from readalign.audio import (
+    AudioTrack,
+    Chapter,
     _chapters_from,
     _duration_of,
     _output_plan,
     discover_inputs,
     ffprobe,
     natural_key,
+    plan_split_boundaries,
+    plan_windows,
     prepare_tracks,
 )
 from readalign.errors import DRMError, InputError
@@ -142,4 +146,122 @@ def test_mp3_conversion_downmixes_surround_and_retains_chapters(tmp_path):
     assert probe["streams"][0]["channels"] == 2
     assert [chapter.title for chapter in track.chapters] == ["First", "Second"]
     assert track.chapters[1].start == pytest.approx(1, abs=0.05)
+    assert source.read_bytes() == original
+
+
+def test_plan_split_boundaries_filters_degenerate_and_clamps_chapters():
+    probe = {
+        "chapters": [
+            {"start_time": "-2", "end_time": "0", "tags": {"title": "Before"}},
+            {"start_time": "0", "end_time": "0", "tags": {"title": "Zero"}},
+            {"start_time": "0", "end_time": "10", "tags": {"title": "First"}},
+            {"start_time": "10", "end_time": "10.005", "tags": {"title": "Tiny"}},
+            {"start_time": "10", "end_time": "35", "tags": {"title": "Second"}},
+            {"start_time": "40", "end_time": "50", "tags": {"title": "Outside"}},
+        ]
+    }
+    assert plan_split_boundaries(probe, None, 30.0, max_seconds=60.0) == [
+        (0.0, 10.0), (10.0, 30.0),
+    ]
+    assert plan_split_boundaries(probe, None, 30.0, max_seconds=60.0, use_chapters=False) == [
+        (0.0, 30.0),
+    ]
+    single = {"chapters": [{"start_time": "2.0", "end_time": "30.0"}]}
+    assert plan_split_boundaries(single, None, 30.0, max_seconds=60.0) == [(0.0, 30.0)]
+
+
+def test_plan_split_boundaries_subdivides_at_silences_and_respects_zero_max(monkeypatch):
+    from readalign import audio
+
+    silences_seen = []
+
+    def fake_silences(_path):
+        silences_seen.append(True)
+        return [(9.2, 9.8), (19.1, 19.9), (39.3, 39.7)]
+
+    monkeypatch.setattr(audio, "detect_silences", fake_silences)
+
+    assert plan_split_boundaries({}, "book.m4b", 25.0, max_seconds=10.0) == [
+        (0.0, 9.5), (9.5, 19.5), (19.5, 25.0),
+    ]
+    assert len(silences_seen) == 1
+
+    # Zero disables duration splitting when chapters are absent.
+    assert plan_split_boundaries({}, "book.m4b", 5000.0, max_seconds=0) == [(0.0, 5000.0)]
+
+    # Long chapters are subdivided while keeping valid chapter boundaries intact.
+    probe = {
+        "chapters": [
+            {"start_time": "0", "end_time": "25"},
+            {"start_time": "25", "end_time": "30"},
+        ]
+    }
+    assert plan_split_boundaries(probe, "book.m4b", 30.0, max_seconds=10.0) == [
+        (0.0, 9.5), (9.5, 19.5), (19.5, 25.0), (25.0, 30.0),
+    ]
+    assert plan_split_boundaries({}, "book.m4b", 25.0, max_seconds=10.0, use_silences=False) == [
+        (0.0, 10.0), (10.0, 20.0), (20.0, 25.0),
+    ]
+
+
+def test_plan_windows_delegates_to_shared_boundary_planner():
+    short = AudioTrack(
+        index=1, source="a.m4b", path="a.m4b", href="audio/part001.m4a",
+        media_type="audio/mp4", duration=20.0, offset=0.0,
+        chapters=[Chapter(0.0, 10.0, "One"), Chapter(10.0, 20.0, "Two")],
+    )
+    assert plan_windows(short, 60.0) == [(0.0, 20.0)]
+    long = AudioTrack(
+        index=1, source="a.m4b", path="a.m4b", href="audio/part001.m4a",
+        media_type="audio/mp4", duration=20.0, offset=0.0,
+        chapters=[Chapter(0.0, 10.0, "One"), Chapter(10.0, 20.0, "Two")],
+    )
+    assert plan_windows(long, 12.0) == [(0.0, 10.0), (10.0, 20.0)]
+
+
+@pytest.mark.skipif(not (shutil.which("ffmpeg") and shutil.which("ffprobe")),
+                    reason="ffmpeg and ffprobe are needed")
+@pytest.mark.parametrize("audio_format", ["auto", "mp3"])
+def test_prepare_tracks_splits_chapters_with_exact_cumulative_offsets(tmp_path, audio_format):
+    import math
+
+    source = tmp_path / "book.m4a"
+    metadata = tmp_path / "chapters.txt"
+    metadata.write_text(
+        ";FFMETADATA1\n"
+        "[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=2000\ntitle=Part A\n"
+        "[CHAPTER]\nTIMEBASE=1/1000\nSTART=2000\nEND=4000\ntitle=Part B\n"
+        "[CHAPTER]\nTIMEBASE=1/1000\nSTART=4000\nEND=6000\ntitle=Part C\n",
+        encoding="utf-8",
+    )
+    subprocess.run([
+        "ffmpeg", "-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i",
+        "sine=frequency=440:duration=6", "-i", str(metadata), "-map_metadata", "1",
+        "-c:a", "aac", str(source),
+    ], check=True)
+    tail = tmp_path / "epilogue.m4a"
+    subprocess.run([
+        "ffmpeg", "-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i",
+        "sine=frequency=520:duration=2", "-c:a", "aac", str(tail),
+    ], check=True)
+    original = source.read_bytes()
+
+    tracks = prepare_tracks(
+        [str(source), str(tail)], str(tmp_path / "work"), "96k",
+        log=lambda *_: None, audio_format=audio_format, split_chapters="auto",
+    )
+    assert len(tracks) == 4
+    assert [track.index for track in tracks] == [1, 2, 3, 4]
+    expected_suffix = ".mp3" if audio_format == "mp3" else ".m4a"
+    assert [track.href for track in tracks] == [
+        f"audio/part00{i}{expected_suffix}" for i in range(1, 5)
+    ]
+    assert [track.chapters[0].title for track in tracks[:3]] == ["Part A", "Part B", "Part C"]
+    assert tracks[0].offset == 0.0
+    for idx in range(1, len(tracks)):
+        assert math.isclose(tracks[idx].offset, tracks[idx - 1].end, rel_tol=0, abs_tol=1e-6)
+    for track in tracks[:3]:
+        probed = ffprobe(track.path)
+        assert probed.get("chapters", []) == []
+        assert track.duration == pytest.approx(_duration_of(probed, track.path), abs=1e-6)
     assert source.read_bytes() == original

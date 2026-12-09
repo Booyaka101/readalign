@@ -231,6 +231,10 @@ take precedence over this gate when more than one check fails.
 --no-vad                 disable the voice-activity filter
 --audio-bitrate RATE     bitrate when audio has to be transcoded (default: 96k)
 --audio-format auto|mp3  preserve supported codecs (default: auto), or use MP3 for compatibility
+--split-chapters POLICY  split monolithic audio at embedded chapters or max duration:
+                         auto, always, or never (default: auto)
+--max-track-minutes N    max minutes per prepared track before cutting at silence; 0 disables
+                         duration splitting when chapters are absent (default: 45)
 --verify [JAR]           validate the result with epubcheck after writing it (needs Java);
                          pass its jar path, or leave the value off to search PATH,
                          EPUBCHECK_HOME and JAVA_HOME for one
@@ -243,6 +247,14 @@ take precedence over this gate when more than one check fails.
 Multiple files are ordered by natural sort, so `part2.mp3` comes before `part10.mp3`. A single
 file covering the whole book is fine, and so is a chapter split over several files; readalign
 works from a continuous timeline and does not assume one file per chapter.
+
+By default (`--split-chapters auto`), a single-file audiobook with two or more embedded chapters
+is split into one prepared track (`audio/partNNN.*`) per chapter, and any track or chapter longer
+than `--max-track-minutes` (default 45; `0` disables duration cuts) is subdivided at silences.
+Use `--split-chapters always` to force chapter splitting whenever two or more chapters exist, or
+`--split-chapters never` to keep each input file as one track. Each emitted segment's real
+container duration is probed so track offsets remain exact across packet boundaries, and
+transcripts are cached per prepared segment.
 
 For a reader that cannot decode AAC or Opus, select MP3 output:
 
@@ -258,7 +270,8 @@ does not change your source files. Timings are measured against the prepared MP3
 original AAC/Opus track. Changing the prepared audio also changes the transcript cache key,
 so the first build in this mode may need to transcribe again. The report records the requested
 `audio_format` and which source files were transcoded. This option does not fix reader resume
-bugs or split a long track into chapters.
+bugs; combine it with chapter splitting (enabled by default) when a reader struggles with a
+single multi-hour track.
 
 Use a dedicated `--work-dir`: its `audio/partNNN.mp3`, `.m4a`, `.opus` and
 `wav/partNNN.wav` paths are reserved for generated files. Builds refuse aliases of the input
@@ -335,10 +348,10 @@ Reader fixes merged upstream may not yet be in the version you have installed.
 2. Check the reader version and audio codec. MP3 output is an option for AAC/Opus decoder
    limitations; an EPUB can be valid while a reader cannot decode its narration.
 3. For large books, use a reader version containing its large-track fixes. readalign stores
-   prepared MP3/M4A/Opus entries without ZIP compression so readers can seek directly. A reader
-   may still extract or copy the whole track before playback. One overlay per content document
-   does not mean the audio is split into separate files. If you already own chapter-sized
-   narration files, pass their directory; they are naturally sorted.
+   prepared MP3/M4A/Opus entries without ZIP compression so readers can seek directly, and
+   `--split-chapters auto` (the default) splits single-file audiobooks at embedded chapters or
+   silence boundaries so readers do not have to load one multi-hour track at once. If you already
+   own chapter-sized narration files, pass their directory; they are naturally sorted.
 4. Test a later chapter, cross a chapter boundary, pause/resume, then close and reopen the book.
    Saving the text position is not the same as saving the narration sentence and audio offset.
    Re-encoding to MP3 is not a guaranteed workaround for narration-position loss.

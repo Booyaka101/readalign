@@ -82,6 +82,12 @@ def build_parser() -> argparse.ArgumentParser:
     build.add_argument("--audio-format", choices=["auto", "mp3"], default="auto",
                        help="embedded audio format: auto preserves supported codecs; mp3 avoids "
                             "AAC/Opus decoder limitations (default: auto)")
+    build.add_argument("--split-chapters", choices=["auto", "always", "never"], default="auto",
+                       help="split monolithic audio by embedded chapters or max duration "
+                            "(default: auto)")
+    build.add_argument("--max-track-minutes", type=float, default=45, metavar="MINUTES",
+                       help="maximum track length before splitting on silence; 0 disables "
+                            "duration splitting (default: 45)")
     build.add_argument("--verify", nargs="?", const="auto", default=None, metavar="EPUBCHECK",
                        help="validate the result with epubcheck after writing it (needs Java). "
                             "Pass its jar path, or leave the value off to search PATH, "
@@ -120,23 +126,52 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _dry_run_plan(package, tracks, log) -> int:
+    from collections import Counter
+
     log("")
     log("dry run, nothing will be transcribed or written")
     log(f"  ebook          {package.title() or '(untitled)'}  EPUB {package.version}")
     log(f"  documents      {len(package.docs)} of {len(package.spine_ids)} spine items carry text")
     log(f"  sentences      {sum(len(doc.sentences) for doc in package.docs)}")
     total = sum(track.duration for track in tracks)
-    log(f"  audio          {len(tracks)} file(s), {total / 3600:.2f} hours")
+    source_counts = Counter(track.source for track in tracks)
+    if len(source_counts) != len(tracks):
+        log(f"  audio          {len(tracks)} track(s) from {len(source_counts)} source file(s), "
+            f"{total / 3600:.2f} hours")
+    else:
+        log(f"  audio          {len(tracks)} file(s), {total / 3600:.2f} hours")
     for track in tracks:
         note = " (transcode)" if track.transcoded else " (stream copy)"
-        log(f"    {track.index:>3}  {os.path.basename(track.source)}  "
+        if source_counts[track.source] > 1:
+            title = track.chapters[0].title if track.chapters else os.path.basename(track.href)
+            name = f"{os.path.basename(track.href)} ({os.path.basename(track.source)}: {title})"
+        else:
+            name = os.path.basename(track.source)
+        log(f"    {track.index:>3}  {name}  "
             f"{track.duration / 60:.1f} min  -> {track.media_type}{note}")
     return 0
 
 
+def _reserve_work_paths(work_dir: str, count: int, protected: list[str]) -> None:
+    """Reserve all prepared audio and WAV paths before ffmpeg can modify any protected file."""
+    for index in range(1, count + 1):
+        scratch_paths = [os.path.join(work_dir, "audio", f"part{index:03d}{suffix}")
+                         for suffix in (".mp3", ".m4a", ".opus")]
+        scratch_paths.append(os.path.join(work_dir, "wav", f"part{index:03d}.wav"))
+        for path in scratch_paths:
+            if any(same_path(path, target) for target in protected):
+                raise InputError(f"the work directory would overwrite an input or output: {path}")
+
+
 def run_build(args) -> int:
     from .align import align
-    from .audio import decode_wav, discover_inputs, prepare_tracks, require_ffmpeg
+    from .audio import (
+        decode_wav,
+        discover_inputs,
+        plan_tracks,
+        prepare_tracks,
+        require_ffmpeg,
+    )
     from .epub import load_epub
     from .package import build_output, ensure_mimetype, write_epub
     from .report import build_report, document_stats, format_summary, write_report
@@ -151,6 +186,8 @@ def run_build(args) -> int:
         raise InputError("--min-token-match must be a finite fraction between 0 and 1")
     if args.beam_size < 1:
         raise InputError("--beam-size must be a positive integer")
+    if not math.isfinite(args.max_track_minutes) or args.max_track_minutes < 0:
+        raise InputError("--max-track-minutes must be a finite non-negative number of minutes")
     out_path = os.path.abspath(args.out)
     if os.path.isdir(out_path):
         raise InputError(f"--out points at a directory: {out_path}")
@@ -200,18 +237,19 @@ def run_build(args) -> int:
     temporary = args.work_dir is None
     ensure_directory(work_dir, "work directory")
     try:
-        for index in range(1, len(sources) + 1):
-            # Reserve all prepared formats before ffmpeg can modify any existing output.
-            scratch_paths = [os.path.join(work_dir, "audio", f"part{index:03d}{suffix}")
-                             for suffix in (".mp3", ".m4a", ".opus")]
-            scratch_paths.append(os.path.join(work_dir, "wav", f"part{index:03d}.wav"))
-            for path in scratch_paths:
-                if any(same_path(path, protected)
-                       for protected in [args.epub, out_path, report_path, *sources]):
-                    raise InputError(f"the work directory would overwrite an input or output: "
-                                     f"{path}")
-        tracks = prepare_tracks(sources, work_dir, args.audio_bitrate, log=log,
-                                audio_format=args.audio_format)
+        protected = [args.epub, out_path, report_path, *sources]
+        _reserve_work_paths(work_dir, len(sources), protected)
+        planned = plan_tracks(
+            sources,
+            audio_format=args.audio_format,
+            split_chapters=args.split_chapters,
+            max_track_minutes=args.max_track_minutes,
+        )
+        _reserve_work_paths(work_dir, len(planned), protected)
+        tracks = prepare_tracks(
+            sources, work_dir, args.audio_bitrate, log=log,
+            audio_format=args.audio_format, planned=planned,
+        )
         if args.dry_run:
             return _dry_run_plan(package, tracks, log)
 
@@ -284,14 +322,17 @@ def run_build(args) -> int:
                 f"{len(result.unaligned_regions)} stretch(es) of the book had no match in the "
                 "narration and were timed by interpolation"
             )
+        asr_info["split_chapters"] = args.split_chapters
         report = build_report(
             package, result, tracks, stats,
             output=out_path,
             asr_info=asr_info,
             drift_threshold=args.drift_threshold,
             warnings=warnings,
+            split_chapters=args.split_chapters,
             extras={"elapsed_seconds": round(time.monotonic() - started, 1),
                     "audio_format": args.audio_format,
+                    "split_chapters": args.split_chapters,
                     "token_match_gate": {
                         "threshold": args.min_token_match,
                         "passed": (result.matched_tokens / result.book_tokens
