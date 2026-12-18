@@ -406,6 +406,10 @@ The first distribution step is PyPI: `python -m build` then `twine upload dist/*
 `pip install readalign` and `uvx readalign` work for everyone. Nothing else in the project depends
 on a hosted service.
 
+## Support
+
+If `readalign` turns your audiobook and ebook into a clean read-along EPUB without manual timing work, consider [sponsoring on GitHub](https://github.com/sponsors/Booyaka101).
+
 ## Licence
 
 MIT. See [LICENSE](LICENSE).

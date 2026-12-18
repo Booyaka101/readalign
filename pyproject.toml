@@ -54,6 +54,7 @@ Homepage = "https://github.com/Booyaka101/readalign"
 Repository = "https://github.com/Booyaka101/readalign"
 Issues = "https://github.com/Booyaka101/readalign/issues"
 Changelog = "https://github.com/Booyaka101/readalign/blob/main/CHANGELOG.md"
+Sponsor = "https://github.com/sponsors/Booyaka101"
 
 [project.scripts]
 readalign = "readalign.cli:main"
