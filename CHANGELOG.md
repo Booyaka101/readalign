@@ -1,5 +1,22 @@
 # Changelog
 
+## 1.5.0 - 2026-12-20
+
+- New: automatic in-memory EPUB 2.0/2.0.1 to EPUB 3.3 upgrade during `readalign build`, so classic
+  EPUB 2 ebooks work directly without an external Calibre conversion step and without modifying the
+  source file on disk.
+- New: `readalign.upgrade.upgrade_epub2_in_memory()` upgrades the OPF package to `version="3.0"`,
+  ensures required Dublin Core metadata and `dcterms:modified`, converts `<meta name="cover">` to
+  `properties="cover-image"`, migrates `opf:role` and `opf:file-as` to EPUB 3 refinements while
+  stripping legacy `opf:*` attributes and broken `<guide>` references, synthesizes an XHTML5
+  Navigation Document from `toc.ncx` (or spine `<title>` / headings when NCX is missing or empty)
+  while keeping `toc.ncx` in the manifest, and upgrades XHTML content documents to XHTML5 with
+  UTF-8 entities, `<meta charset="utf-8"/>`, unique `id` migration from `<a name>`, and legacy tag
+  cleanup without altering visible text tokens.
+- New: `--no-upgrade-epub2` flag on `readalign build` restores strict EPUB 2 refusal on demand.
+  `EpubPackage` and `readalign-report.json` now record `source_epub_version` and
+  `upgraded_from_epub2`, and the CLI prints a concise one-line status when upgrading in memory.
+
 ## 1.4.0 - 2026-12-09
 
 - New: `--split-chapters {auto,always,never}` (default `auto`) and `--max-track-minutes N`
