@@ -25,6 +25,7 @@ def test_defaults_match_the_documented_ones():
     assert args.audio_format == "auto"
     assert args.split_chapters == "auto"
     assert args.max_track_minutes == 45
+    assert args.upgrade_epub2 is True
 
 
 def test_split_chapters_options_and_validation(tmp_path, capsys):

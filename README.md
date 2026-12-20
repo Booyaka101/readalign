@@ -215,7 +215,7 @@ take precedence over this gate when more than one check fails.
 
 ```
 --audio PATH             a file, a directory of numbered files, or a glob
---epub PATH              the matching DRM-free EPUB
+--epub PATH              the matching DRM-free EPUB (EPUB 2 is upgraded to EPUB 3 in memory)
 --out PATH               the EPUB to write
 --report PATH            JSON report path (default: readalign-report.json beside --out)
 --model NAME             faster-whisper model (default: large-v3-turbo)
@@ -241,6 +241,7 @@ take precedence over this gate when more than one check fails.
 --work-dir PATH          scratch directory instead of a temporary one
 --cache-dir PATH         transcript cache location
 --no-cache               neither read nor write the transcript cache
+--no-upgrade-epub2       refuse EPUB 2 input instead of upgrading it to EPUB 3 in memory
 --quiet                  only print errors and the summary
 ```
 
@@ -263,6 +264,23 @@ The `--audio-format` option requires readalign 1.3.0 or later.
 ```
 readalign build --audio book.m4b --epub book.epub --out read-along.epub --audio-format mp3
 ```
+
+### EPUB 2 input
+
+Since readalign 1.5.0, EPUB 2.0 and 2.0.1 ebooks are upgraded to EPUB 3.3 in memory before Media
+Overlays are added, without touching your input file on disk or requiring Calibre first:
+
+```
+readalign build --audio audiobook.m4b --epub classic-epub2.epub --out read-along.epub
+```
+
+The upgrader updates the package document to version 3.0, adds `dcterms:modified`, converts
+`<meta name="cover">` to `properties="cover-image"`, migrates `opf:role` and `opf:file-as` to
+EPUB 3 refinements, synthesizes an XHTML5 Navigation Document from `toc.ncx` (or from spine titles
+and headings when NCX is missing) while keeping `toc.ncx` for legacy readers, and upgrades XHTML
+content documents to XHTML5 with UTF-8 entities and cleaned legacy markup. `readalign-report.json`
+records `source_epub_version` and `upgraded_from_epub2`. Pass `--no-upgrade-epub2` if you want
+builds to refuse EPUB 2 inputs instead.
 
 Existing MP3 sources are stream-copied. Other codecs are re-encoded with ffmpeg's `libmp3lame`
 encoder at `--audio-bitrate` (default 96k). Re-encoding takes time and can reduce quality; it

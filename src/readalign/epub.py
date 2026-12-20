@@ -10,6 +10,7 @@ import posixpath
 import re
 import zipfile
 import zlib
+from collections.abc import Collection
 from dataclasses import dataclass, field
 from urllib.parse import unquote
 
@@ -129,6 +130,34 @@ class ManifestItem:
     element: etree._Element
 
 
+def resolve_href(base_dir: str, href: str) -> str:
+    """Resolve an archive-relative href (stripping any fragment) against ``base_dir``."""
+    target = unquote(href.split("#", 1)[0])
+    joined = posixpath.join(base_dir, target) if base_dir else target
+    return posixpath.normpath(joined)
+
+
+def free_id(taken: Collection[str], base: str) -> str:
+    """Return ``base`` or ``base-N`` that does not collide with ``taken``."""
+    if base not in taken:
+        return base
+    suffix = 2
+    while f"{base}-{suffix}" in taken:
+        suffix += 1
+    return f"{base}-{suffix}"
+
+
+def free_resource_href(opf_dir: str, reserved: set[str], href: str) -> str:
+    """Return ``href`` or ``stem.N.ext`` whose resolved path is absent from ``reserved``."""
+    stem, extension = posixpath.splitext(href)
+    candidate = href
+    suffix = 2
+    while resolve_href(opf_dir, candidate).casefold() in reserved:
+        candidate = f"{stem}.{suffix}{extension}"
+        suffix += 1
+    return candidate
+
+
 @dataclass
 class EpubPackage:
     source: str
@@ -142,6 +171,12 @@ class EpubPackage:
     manifest: dict[str, ManifestItem]
     spine_ids: list[str]
     docs: list[ContentDoc]
+    source_epub_version: str = ""
+    upgraded_from_epub2: bool = False
+
+    def __post_init__(self) -> None:
+        if not self.source_epub_version:
+            self.source_epub_version = self.version
 
     @property
     def opf_dir(self) -> str:
@@ -149,9 +184,7 @@ class EpubPackage:
 
     def resolve(self, href: str) -> str:
         """Turn an href relative to the package document into a path inside the archive."""
-        target = unquote(href.split("#", 1)[0])
-        joined = posixpath.join(self.opf_dir, target) if self.opf_dir else target
-        return posixpath.normpath(joined)
+        return resolve_href(self.opf_dir, href)
 
     def title(self) -> str | None:
         for element in self.opf_tree.getroot().iter(f"{{{DC_NS}}}title"):
@@ -231,19 +264,21 @@ def _check_drm(files: dict[str, bytes]) -> None:
             raise DRMError("readalign does not handle DRM-protected files")
 
 
-def load_epub(path: str) -> EpubPackage:
-    """Load an EPUB 3 package and annotate every XHTML document in its spine."""
+def load_epub(path: str, *, upgrade_epub2: bool = True) -> EpubPackage:
+    """Load an EPUB package (upgrading EPUB 2 in memory when allowed) and annotate its spine."""
     if path.lower().endswith(".acsm"):
         raise DRMError("readalign does not handle DRM-protected files")
     with open_archive(path) as archive:
         try:
-            return _load_open(path, archive)
+            return _load_open(path, archive, upgrade_epub2=upgrade_epub2)
         except (zipfile.BadZipFile, zlib.error, NotImplementedError, RuntimeError) as exc:
             # A corrupt member survives the central directory and only fails on read.
             raise InputError(f"{path} is not a readable EPUB: {exc}") from None
 
 
-def _load_open(path: str, archive: zipfile.ZipFile) -> EpubPackage:
+def _load_open(
+    path: str, archive: zipfile.ZipFile, *, upgrade_epub2: bool = True
+) -> EpubPackage:
     order = archive.namelist()
     files: Member = {
         name: ArchiveMember(path, name) for name in order if not name.endswith("/")
@@ -276,10 +311,20 @@ def _load_open(path: str, archive: zipfile.ZipFile) -> EpubPackage:
 
     opf_tree = _parse_xml(files[opf_path], opf_path)
     root = opf_tree.getroot()
-    version = root.get("version", "")
-    if not version.startswith("3"):
+    source_version = root.get("version", "")
+    upgraded_from_epub2 = False
+    upgrade_result = None
+    if source_version.startswith("2") and upgrade_epub2:
+        from .upgrade import upgrade_epub2_in_memory
+
+        upgrade_result = upgrade_epub2_in_memory(opf_tree, opf_path, files)
+        upgraded_from_epub2 = True
+        version = root.get("version", "3.0")
+    elif source_version.startswith("3"):
+        version = source_version
+    else:
         raise InputError(
-            f"{path} is an EPUB {version or '2'} package; media overlays need EPUB 3. "
+            f"{path} is an EPUB {source_version or '2'} package; media overlays need EPUB 3. "
             "Convert it to EPUB 3 first (Calibre can do this)."
         )
 
@@ -313,14 +358,20 @@ def _load_open(path: str, archive: zipfile.ZipFile) -> EpubPackage:
         manifest=manifest,
         spine_ids=spine_ids,
         docs=[],
+        source_epub_version=source_version,
+        upgraded_from_epub2=upgraded_from_epub2,
     )
-    _load_documents(package, archive)
+    _load_documents(package, archive, upgrade_result=upgrade_result)
     if not package.docs:
         raise InputError(f"{path} has no XHTML content documents in its spine")
     return package
 
 
-def _load_documents(package: EpubPackage, archive: zipfile.ZipFile) -> None:
+def _load_documents(
+    package: EpubPackage, archive: zipfile.ZipFile, *, upgrade_result=None
+) -> None:
+    recovered_docs = upgrade_result.recovered_docs if upgrade_result is not None else set()
+    reencoded_docs = upgrade_result.reencoded_docs if upgrade_result is not None else {}
     for item_id in package.spine_ids:
         item = package.manifest.get(item_id)
         if item is None or item.media_type != "application/xhtml+xml":
@@ -328,7 +379,8 @@ def _load_documents(package: EpubPackage, archive: zipfile.ZipFile) -> None:
         zip_path = package.resolve(item.href)
         if zip_path not in package.files:
             continue
-        data = archive.read(zip_path)
+        existing = package.files[zip_path]
+        data = existing if isinstance(existing, bytes) else archive.read(zip_path)
         package.files[zip_path] = data
         tree, recovered, encoding = parse_content_document(data, zip_path)
         doc_index = len(package.docs)
@@ -337,8 +389,8 @@ def _load_documents(package: EpubPackage, archive: zipfile.ZipFile) -> None:
             zip_path=zip_path,
             href=item.href,
             tree=tree,
-            recovered=recovered,
-            reencoded_from=encoding,
+            recovered=recovered or (zip_path in recovered_docs),
+            reencoded_from=encoding or reencoded_docs.get(zip_path),
         )
         doc.sentences = annotate_document(doc.tree, doc_index)
         package.docs.append(doc)
@@ -488,12 +540,7 @@ def element_ids(tree: etree._ElementTree) -> set[str]:
 
 
 def _unique_id(candidate: str, taken: set[str]) -> str:
-    identifier = _ID_SAFE.sub("-", candidate)
-    if identifier in taken:
-        suffix = 2
-        while f"{identifier}-{suffix}" in taken:
-            suffix += 1
-        identifier = f"{identifier}-{suffix}"
+    identifier = free_id(taken, _ID_SAFE.sub("-", candidate))
     taken.add(identifier)
     return identifier
 

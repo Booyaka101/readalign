@@ -158,7 +158,7 @@ def test_a_directory_is_a_clean_error(tmp_path, entry_point):
 def test_epub_2_is_refused_with_a_hint(tmp_path):
     path = build_epub(str(tmp_path / "old.epub"), version="2.0")
     with pytest.raises(InputError) as info:
-        load_epub(path)
+        load_epub(path, upgrade_epub2=False)
     assert "EPUB 3" in str(info.value)
 
 

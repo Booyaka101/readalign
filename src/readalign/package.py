@@ -19,7 +19,14 @@ from lxml import etree
 from .align import TimedSentence
 from .audio import AudioTrack
 from .clock import format_clock
-from .epub import OPF_NS, EpubPackage, ManifestItem, local_name
+from .epub import (
+    OPF_NS,
+    EpubPackage,
+    ManifestItem,
+    free_id,
+    free_resource_href,
+    local_name,
+)
 from .errors import InputError
 from .fs import atomic_output, ensure_directory, unique_filenames
 from .members import Member, MemberReader, SourceFile
@@ -61,12 +68,7 @@ def _metadata_element(package: EpubPackage) -> etree._Element:
 
 
 def _free_id(package: EpubPackage, base: str) -> str:
-    if base not in package.manifest:
-        return base
-    suffix = 2
-    while f"{base}-{suffix}" in package.manifest:
-        suffix += 1
-    return f"{base}-{suffix}"
+    return free_id(package.manifest, base)
 
 
 def _add_manifest_item(
@@ -97,13 +99,7 @@ def _free_resource_href(package: EpubPackage, files: Member, href: str) -> str:
     """Do not overwrite unrelated resources that happen to use a generated filename."""
     reserved = {path.casefold() for path in files}
     reserved.update(package.resolve(item.href).casefold() for item in package.manifest.values())
-    stem, extension = posixpath.splitext(href)
-    candidate = href
-    suffix = 2
-    while package.resolve(candidate).casefold() in reserved:
-        candidate = f"{stem}.{suffix}{extension}"
-        suffix += 1
-    return candidate
+    return free_resource_href(package.opf_dir, reserved, href)
 
 
 def _strip_previous_run(package: EpubPackage, manifest: etree._Element) -> set[str]:
