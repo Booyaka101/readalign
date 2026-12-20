@@ -517,6 +517,63 @@ def test_direct_upgrade_synthesizes_missing_required_dc_elements():
     assert "nav.xhtml" in files
 
 
+def test_review_edge_cases_unique_id_collision_bad_toc_and_malformed_modified():
+    opf_xml = b"""<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="2.0" unique-identifier="c1">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:identifier>urn:uuid:collision-check</dc:identifier>
+    <dc:title>Edge Case Book</dc:title>
+    <dc:language>en</dc:language>
+    <meta property="dcterms:modified">2020-01-01</meta>
+  </metadata>
+  <manifest>
+    <item id="c1" href="c1.xhtml" media-type="application/xhtml+xml"/>
+    <item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>
+  </manifest>
+  <spine toc="c1"><itemref idref="c1"/></spine>
+</package>
+"""
+    ncx_xml = b"""<?xml version="1.0" encoding="UTF-8"?>
+<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1">
+  <navMap>
+    <navPoint id="bad" playOrder="1">
+      <navLabel><text>Unmanifested</text></navLabel>
+      <content src="unmanifested.xhtml"/>
+    </navPoint>
+    <navPoint id="good" playOrder="2">
+      <navLabel><text>Real Chapter</text></navLabel>
+      <content src="c1.xhtml#ghost-fragment"/>
+    </navPoint>
+  </navMap>
+</ncx>
+"""
+    files: dict[str, bytes] = {
+        "content.opf": opf_xml,
+        "toc.ncx": ncx_xml,
+        "unmanifested.xhtml": b"<html><body><p>Not in manifest.</p></body></html>",
+        "c1.xhtml": b"<html><head><title>C1</title></head><body><p>Hello world.</p></body></html>",
+    }
+    opf_tree = etree.ElementTree(etree.fromstring(opf_xml))
+    upgrade_epub2_in_memory(opf_tree, "content.opf", files)
+
+    root = opf_tree.getroot()
+    # unique-identifier avoided colliding with manifest item id="c1".
+    uid = root.get("unique-identifier")
+    assert uid != "c1"
+    all_ids = [el.get("id") for el in root.iter() if el.get("id")]
+    assert len(all_ids) == len(set(all_ids))
+    # Invalid spine/@toc pointing to non-NCX item was removed.
+    spine = root.find(f"{{{OPF_NS}}}spine")
+    assert spine.get("toc") is None
+    # Malformed dcterms:modified was normalized to UTC ISO-8601 seconds format.
+    modified = root.find(f".//{{{OPF_NS}}}meta[@property='dcterms:modified']").text
+    assert re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", modified)
+    # Unmanifested NCX entry dropped; dangling fragment stripped from valid target.
+    nav_root = etree.fromstring(files["nav.xhtml"])
+    links = [(a.get("href"), a.text) for a in nav_root.findall(f".//{{{XHTML_NS}}}a")]
+    assert links == [("c1.xhtml", "Real Chapter")]
+
+
 def _convert_aesop_to_epub2(target: Path) -> str:
     """Create a realistic EPUB 2.0.1 variant of the bundled Aesop sample."""
     source_epub = AESOP_DIR / "aesop-two-fables.epub"

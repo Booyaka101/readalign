@@ -46,6 +46,7 @@ _ENTITY_RE = re.compile(r"&([A-Za-z][A-Za-z0-9]*);")
 _CDATA_SPLIT_RE = re.compile(r"(<!\[CDATA\[.*?\]\]>)", re.DOTALL)
 _DOCTYPE_RE = re.compile(r"<!DOCTYPE\b[^>\[]*(?:\[[^\]]*\])?\s*>", re.IGNORECASE | re.DOTALL)
 _MARC_RELATOR_RE = re.compile(r"^[a-z]{3}$")
+_ISO_UTC_SECONDS_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
 
 _HEADING_TAGS = {"h1", "h2", "h3", "h4", "h5", "h6"}
 _PHRASING_PARENTS = {
@@ -160,13 +161,6 @@ def _all_opf_ids(root: etree._Element) -> set[str]:
     }
 
 
-def _find_dc_text(metadata: etree._Element, name: str) -> str | None:
-    for element in metadata.findall(f"{{{DC_NS}}}{name}"):
-        if element.text and element.text.strip():
-            return element.text.strip()
-    return None
-
-
 def _ensure_dc_element(
     metadata: etree._Element, name: str, default_value: str
 ) -> etree._Element:
@@ -200,8 +194,14 @@ def _upgrade_opf_metadata(
     identifiers = metadata.findall(f"{{{DC_NS}}}identifier")
     if unique_id:
         if not any(el.get("id") == unique_id for el in identifiers):
-            first_identifier.set("id", unique_id)
-            opf_ids.add(unique_id)
+            if unique_id in opf_ids:
+                uid_attr = free_id(opf_ids, "uid")
+                opf_ids.add(uid_attr)
+                first_identifier.set("id", uid_attr)
+                root.set("unique-identifier", uid_attr)
+            else:
+                first_identifier.set("id", unique_id)
+                opf_ids.add(unique_id)
     else:
         existing_id = next((el.get("id") for el in identifiers if el.get("id")), None)
         if existing_id:
@@ -315,7 +315,7 @@ def _upgrade_opf_metadata(
         modified = etree.SubElement(metadata, f"{{{OPF_NS}}}meta")
         modified.set("property", "dcterms:modified")
         modified.text = modified_now
-    elif not (modified.text or "").strip():
+    elif not _ISO_UTC_SECONDS_RE.fullmatch((modified.text or "").strip()):
         modified.text = modified_now
 
     return language, book_title
@@ -578,6 +578,7 @@ def _toc_entries_from_ncx(
     nav_zip_path: str,
     files: Member,
     doc_ids: dict[str, set[str]],
+    valid_targets: set[str],
 ) -> list[_TocEntry]:
     """Recursively convert NCX <navMap>/<navPoint> elements into TOC entries."""
     parser = etree.XMLParser(resolve_entities=False, huge_tree=True)
@@ -601,7 +602,7 @@ def _toc_entries_from_ncx(
             return None
         path_part, frag = [*raw_src.split("#", 1), ""][:2]
         target_zip = resolve_href(ncx_dir, path_part)
-        if target_zip not in files:
+        if target_zip not in files or target_zip not in valid_targets:
             return None
         rel = relative_href(nav_zip_path, target_zip)
         if frag:
@@ -739,9 +740,9 @@ def _locate_ncx_item(
         toc_id = (spine.get("toc") or "").strip()
         if toc_id:
             item = items_by_id.get(toc_id)
-            if item is not None:
+            if item is not None and item.get("media-type") == "application/x-dtbncx+xml":
                 return item
-            # Broken spine/@toc fails epubcheck; remove it when dangling.
+            # Broken or non-NCX spine/@toc fails epubcheck; remove it when invalid.
             del spine.attrib["toc"]
     return next(
         (item for item in items if item.get("media-type") == "application/x-dtbncx+xml"),
@@ -815,6 +816,12 @@ def upgrade_epub2_in_memory(
             nav_zip_path = resolve_href(opf_dir, nav_href)
             nav_id = free_id(_all_opf_ids(root), "nav")
 
+            valid_targets = {
+                resolve_href(opf_dir, item.get("href") or "")
+                for item in manifest_items
+                if item.get("href")
+                and item.get("media-type") in {"application/xhtml+xml", "image/svg+xml"}
+            }
             entries: list[_TocEntry] = []
             ncx_item = _locate_ncx_item(spine, manifest)
             if ncx_item is not None and ncx_item.get("href"):
@@ -822,7 +829,7 @@ def upgrade_epub2_in_memory(
                 ncx_bytes = _read_member_bytes(files, ncx_zip_path, reader)
                 if ncx_bytes is not None:
                     entries = _toc_entries_from_ncx(
-                        ncx_bytes, ncx_zip_path, nav_zip_path, files, doc_ids
+                        ncx_bytes, ncx_zip_path, nav_zip_path, files, doc_ids, valid_targets
                     )
                 elif spine is not None and spine.get("toc") == ncx_item.get("id"):
                     del spine.attrib["toc"]
