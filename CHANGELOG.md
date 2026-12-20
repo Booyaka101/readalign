@@ -1,5 +1,28 @@
 # Changelog
 
+## 1.5.1 - 2026-12-20
+
+- Fixed: EPUB 2 OPF upgrade now deduplicates unrefined `dcterms:modified` entries, ignores refined
+  `dcterms:modified` when ensuring package-level modified metadata, migrates legacy
+  `<dcterms:modified>` elements from the `dcterms` namespace, strips stray `name`/`content`
+  attributes, and validates calendar UTC timestamps.
+- Fixed: `unique-identifier` handling drops empty duplicate required `<dc:*>` elements, validates
+  XML NCName syntax, preserves existing valid ids on `<dc:identifier>`, cleans up refinements
+  targeting removed elements, avoids duplicating existing refinements, normalizes uppercase
+  3-letter MARC relator codes, and matches `<meta name="cover">` against resolved relative or
+  percent-encoded hrefs.
+- Fixed: `toc.ncx` parsing now applies encoding fallbacks, DOCTYPE stripping, and HTML named-entity
+  resolution; `<guide>` references are validated against manifested content documents and dangling
+  fragments are stripped; empty or invalid `spine/@toc` attributes are removed even when a
+  Navigation Document already exists.
+- Fixed: XHTML5 upgrade preserves per-document `xml:lang`/`lang` attributes, strips additional
+  obsolete HTML4 attributes (`head@profile`, `meta@scheme`, non-HTML5 `<meta http-equiv>`, and
+  legacy form/object/list attributes), cleans empty or whitespace-containing `id` attributes,
+  handles leading UTF-8 BOMs cleanly, detects `<form>` for `properties="scripted"`, and ensures
+  `<body>` exists.
+- Fixed: moved the `EPUB 2 input` section in `README.md` so it no longer splits the
+  `--audio-format mp3` documentation.
+
 ## 1.5.0 - 2026-12-20
 
 - New: automatic in-memory EPUB 2.0/2.0.1 to EPUB 3.3 upgrade during `readalign build`, so classic

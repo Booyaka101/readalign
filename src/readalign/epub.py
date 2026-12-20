@@ -311,7 +311,7 @@ def _load_open(
 
     opf_tree = _parse_xml(files[opf_path], opf_path)
     root = opf_tree.getroot()
-    source_version = root.get("version", "")
+    source_version = root.get("version", "").strip()
     upgraded_from_epub2 = False
     upgrade_result = None
     if source_version.startswith("2") and upgrade_epub2:
@@ -530,11 +530,12 @@ def _snap_to_elements(boundaries: list[int], items: list[_Item]) -> list[int]:
     return snapped
 
 
-def element_ids(tree: etree._ElementTree) -> set[str]:
-    """Every id already in a content document, so generated ones never collide with them."""
+def element_ids(node: etree._Element | etree._ElementTree) -> set[str]:
+    """Every id already in a tree or element, so generated ones never collide with them."""
+    root = node.getroot() if isinstance(node, etree._ElementTree) else node
     return {
         element.get("id")
-        for element in tree.getroot().iter()
+        for element in root.iter()
         if isinstance(element.tag, str) and element.get("id")
     }
 

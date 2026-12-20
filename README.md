@@ -265,6 +265,22 @@ The `--audio-format` option requires readalign 1.3.0 or later.
 readalign build --audio book.m4b --epub book.epub --out read-along.epub --audio-format mp3
 ```
 
+Existing MP3 sources are stream-copied. Other codecs are re-encoded with ffmpeg's `libmp3lame`
+encoder at `--audio-bitrate` (default 96k). Re-encoding takes time and can reduce quality; it
+does not change your source files. Timings are measured against the prepared MP3, not the
+original AAC/Opus track. Changing the prepared audio also changes the transcript cache key,
+so the first build in this mode may need to transcribe again. The report records the requested
+`audio_format` and which source files were transcoded. This option does not fix reader resume
+bugs; combine it with chapter splitting (enabled by default) when a reader struggles with a
+single multi-hour track.
+
+Use a dedicated `--work-dir`: its `audio/partNNN.mp3`, `.m4a`, `.opus` and
+`wav/partNNN.wav` paths are reserved for generated files. Builds refuse aliases of the input
+ebook, source audio, output EPUB or report at those paths before preparing audio. The generated
+`<output-name>-sidecars/` directory must also be separate from your inputs and report; previous
+`align.json` and `.vtt` files there are replaced on a rerun. Chapter-derived VTT filenames are
+sanitized for safe local paths, while `align.json` retains the original document hrefs.
+
 ### EPUB 2 input
 
 Since readalign 1.5.0, EPUB 2.0 and 2.0.1 ebooks are upgraded to EPUB 3.3 in memory before Media
@@ -281,22 +297,6 @@ and headings when NCX is missing) while keeping `toc.ncx` for legacy readers, an
 content documents to XHTML5 with UTF-8 entities and cleaned legacy markup. `readalign-report.json`
 records `source_epub_version` and `upgraded_from_epub2`. Pass `--no-upgrade-epub2` if you want
 builds to refuse EPUB 2 inputs instead.
-
-Existing MP3 sources are stream-copied. Other codecs are re-encoded with ffmpeg's `libmp3lame`
-encoder at `--audio-bitrate` (default 96k). Re-encoding takes time and can reduce quality; it
-does not change your source files. Timings are measured against the prepared MP3, not the
-original AAC/Opus track. Changing the prepared audio also changes the transcript cache key,
-so the first build in this mode may need to transcribe again. The report records the requested
-`audio_format` and which source files were transcoded. This option does not fix reader resume
-bugs; combine it with chapter splitting (enabled by default) when a reader struggles with a
-single multi-hour track.
-
-Use a dedicated `--work-dir`: its `audio/partNNN.mp3`, `.m4a`, `.opus` and
-`wav/partNNN.wav` paths are reserved for generated files. Builds refuse aliases of the input
-ebook, source audio, output EPUB or report at those paths before preparing audio. The generated
-`<output-name>-sidecars/` directory must also be separate from your inputs and report; previous
-`align.json` and `.vtt` files there are replaced on a rerun. Chapter-derived VTT filenames are
-sanitized for safe local paths, while `align.json` retains the original document hrefs.
 
 ### The optional refine pass
 
