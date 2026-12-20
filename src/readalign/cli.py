@@ -98,6 +98,9 @@ def build_parser() -> argparse.ArgumentParser:
                        help=f"transcript cache (default: {_cache_root()})")
     build.add_argument("--no-cache", dest="cache", action="store_false", default=True,
                        help="do not read or write the transcript cache")
+    build.add_argument("--no-upgrade-epub2", dest="upgrade_epub2", action="store_false",
+                       default=True,
+                       help="refuse EPUB 2 input instead of upgrading it to EPUB 3 in memory")
     build.add_argument("--quiet", action="store_true", help="only print errors and the summary")
 
     check = subparsers.add_parser("check", help="validate the media overlays in an EPUB")
@@ -130,7 +133,12 @@ def _dry_run_plan(package, tracks, log) -> int:
 
     log("")
     log("dry run, nothing will be transcribed or written")
-    log(f"  ebook          {package.title() or '(untitled)'}  EPUB {package.version}")
+    version_note = (
+        f"EPUB {package.version} (upgraded from EPUB {package.source_epub_version})"
+        if package.upgraded_from_epub2
+        else f"EPUB {package.version}"
+    )
+    log(f"  ebook          {package.title() or '(untitled)'}  {version_note}")
     log(f"  documents      {len(package.docs)} of {len(package.spine_ids)} spine items carry text")
     log(f"  sentences      {sum(len(doc.sentences) for doc in package.docs)}")
     total = sum(track.duration for track in tracks)
@@ -214,7 +222,9 @@ def run_build(args) -> int:
     require_ffmpeg()
     log(f"readalign {__version__}")
     log(f"reading {args.epub}")
-    package = load_epub(args.epub)
+    package = load_epub(args.epub, upgrade_epub2=args.upgrade_epub2)
+    if package.upgraded_from_epub2:
+        log(f"  upgraded EPUB {package.source_epub_version} to EPUB {package.version} in memory")
     sentences = [sentence for doc in package.docs for sentence in doc.sentences]
     if not sentences:
         raise InputError(

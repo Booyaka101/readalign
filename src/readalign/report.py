@@ -86,6 +86,8 @@ def build_report(
             "epub": os.path.abspath(package.source),
             "title": package.title(),
             "epub_version": package.version,
+            "source_epub_version": package.source_epub_version or package.version,
+            "upgraded_from_epub2": package.upgraded_from_epub2,
             "audio_files": [os.path.basename(source) for source in seen_sources],
             "source_files": len(seen_sources),
             "prepared_tracks": len(tracks),
