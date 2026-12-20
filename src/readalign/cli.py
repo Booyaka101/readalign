@@ -70,8 +70,17 @@ def build_parser() -> argparse.ArgumentParser:
                        help="probe the inputs and print the plan without transcribing")
     build.add_argument("--narrator", default=None, help="value for the media:narrator metadata")
     build.add_argument("--refine", action="store_true",
-                       help="sharpen boundaries with the MMS CTC aligner "
-                            "(needs readalign[refine]; that model is CC BY-NC 4.0)")
+                       help="sharpen boundaries with a forced aligner "
+                            "(defaults to MMS_FA, CC BY-NC 4.0, unless --aligner qwen3 is set)")
+    build.add_argument("--aligner", choices=["mms", "qwen3"], default=None,
+                       help="forced-alignment backend: qwen3 (Apache-2.0, needs readalign[qwen3]) "
+                            "or mms (CC BY-NC 4.0, needs readalign[refine]). "
+                            "Passing --aligner enables refinement automatically")
+    build.add_argument("--granularity", choices=["sentence", "word"], default="sentence",
+                       help="SMIL highlight granularity: sentence (default) or word")
+    build.add_argument("--external-audio-base", default=None, metavar="URL",
+                       help="host audio remotely under this http:// or https:// base URL instead "
+                            "of embedding audio in the EPUB")
     build.add_argument("--device", default="auto", choices=["auto", "cuda", "cpu"],
                        help="where to run the recogniser (default: auto)")
     build.add_argument("--beam-size", type=int, default=5, help="whisper beam size (default: 5)")
@@ -181,7 +190,12 @@ def run_build(args) -> int:
         require_ffmpeg,
     )
     from .epub import load_epub
-    from .package import build_output, ensure_mimetype, write_epub
+    from .package import (
+        build_output,
+        ensure_mimetype,
+        validate_external_audio_base,
+        write_epub,
+    )
     from .report import build_report, document_stats, format_summary, write_report
 
     log = (lambda *_: None) if args.quiet else print
@@ -196,6 +210,11 @@ def run_build(args) -> int:
         raise InputError("--beam-size must be a positive integer")
     if not math.isfinite(args.max_track_minutes) or args.max_track_minutes < 0:
         raise InputError("--max-track-minutes must be a finite non-negative number of minutes")
+    external_audio_base = (
+        validate_external_audio_base(args.external_audio_base)
+        if args.external_audio_base is not None
+        else None
+    )
     out_path = os.path.abspath(args.out)
     if os.path.isdir(out_path):
         raise InputError(f"--out points at a directory: {out_path}")
@@ -289,14 +308,23 @@ def run_build(args) -> int:
 
         log("aligning")
         result = align(sentences, words, tracks, log=log)
-        if args.refine:
+        effective_aligner = args.aligner or ("mms" if args.refine else None)
+        if effective_aligner is not None:
             from .refine import refine
 
-            asr_info["refine"] = refine(result, tracks, device=args.device, log=log)
-            warnings.append(
-                "built with --refine: the MMS-300m aligner is CC BY-NC 4.0, so these timings "
-                "are for non-commercial use"
+            asr_info["refine"] = refine(
+                result,
+                tracks,
+                device=args.device,
+                aligner=effective_aligner,
+                language=args.language or asr_info.get("language"),
+                log=log,
             )
+            if effective_aligner == "mms":
+                warnings.append(
+                    "built with --refine: the MMS-300m aligner is CC BY-NC 4.0, so these timings "
+                    "are for non-commercial use"
+                )
 
         entries_by_doc: dict[str, list] = {}
         for entry in result.timed:
@@ -308,7 +336,14 @@ def run_build(args) -> int:
                 "and the ebook are the same work."
             )
 
-        files, summary = build_output(package, entries_by_doc, tracks, narrator=args.narrator)
+        files, summary = build_output(
+            package,
+            entries_by_doc,
+            tracks,
+            narrator=args.narrator,
+            granularity=args.granularity,
+            external_audio_base=external_audio_base,
+        )
         ensure_mimetype(files)
         write_epub(out_path, files, package.order)
         log(f"wrote {out_path} ({os.path.getsize(out_path) / 1_048_576:.1f} MB, "
@@ -349,6 +384,12 @@ def run_build(args) -> int:
                                    if result.book_tokens else 0.0) >= args.min_token_match,
                     },
                     "overlay_duration": summary["total_duration"],
+                    "granularity": args.granularity,
+                    **(
+                        {"external_audio_base": external_audio_base}
+                        if external_audio_base is not None
+                        else {}
+                    ),
                     **({"verify": verification} if verification is not None else {})},
         )
         write_report(report_path, report)
@@ -515,7 +556,7 @@ def _check_epub(path: str, *, probe_audio: bool) -> dict:
 
     from .clock import parse_clock
     from .epub import OPF_NS
-    from .smil import SMIL_NS
+    from .smil import SMIL_NS, is_remote_url
 
     errors: list[str] = []
     warnings: list[str] = []
@@ -536,10 +577,11 @@ def _check_epub(path: str, *, probe_audio: bool) -> dict:
         manifest_items = list(opf.iter(f"{{{OPF_NS}}}item"))
         if len(items) != len(manifest_items):
             errors.append("the manifest has missing or duplicate item ids")
-        manifested = {
-            _resolve(opf_path, item.get("href", "")): item.get("media-type", "")
-            for item in items.values()
-        }
+        manifested: dict[str, str] = {}
+        for item in items.values():
+            href = item.get("href", "")
+            key = href if is_remote_url(href) else _resolve(opf_path, href)
+            manifested[key] = item.get("media-type", "")
         spine = [ref.get("idref") for ref in opf.iter(f"{{{OPF_NS}}}itemref") if ref.get("idref")]
         for idref in spine:
             if idref not in items:
@@ -588,6 +630,8 @@ def _check_epub(path: str, *, probe_audio: bool) -> dict:
                 continue
             overlay_clip = 0.0
             overlay_pars = list(smil.iter(f"{{{SMIL_NS}}}par"))
+            overlay_props = set((overlay.get("properties") or "").split())
+            overlay_uses_remote = False
             if smil.tag != f"{{{SMIL_NS}}}smil" or not overlay_pars:
                 errors.append(f"{smil_path}: overlay has no SMIL par elements")
             expected_document = _resolve(opf_path, item.get("href", ""))
@@ -615,10 +659,14 @@ def _check_epub(path: str, *, probe_audio: bool) -> dict:
                 if audio is None or not audio.get("src"):
                     errors.append(f"{smil_path}: a par has no audio src")
                     continue
-                audio_path = _resolve(smil_path, audio.get("src"))
+                raw_audio_src = audio.get("src")
+                remote_audio = is_remote_url(raw_audio_src)
+                audio_path = raw_audio_src if remote_audio else _resolve(smil_path, raw_audio_src)
                 if not manifested.get(audio_path, "").startswith("audio/"):
                     errors.append(f"{smil_path}: audio target is not a manifested audio file")
-                if audio_path not in names:
+                if remote_audio:
+                    overlay_uses_remote = True
+                elif audio_path not in names:
                     errors.append(f"{smil_path}: audio points at a missing file {audio_path}")
                     continue
                 try:
@@ -639,7 +687,13 @@ def _check_epub(path: str, *, probe_audio: bool) -> dict:
                             backward_jumps[audio_path] = backward_jumps.get(audio_path, 0.0) - delta
                     last_clip_end[audio_path] = end
                 overlay_clip += max(0.0, end - begin)
-                max_clip_end[audio_path] = max(max_clip_end.get(audio_path, 0.0), end)
+                if not remote_audio:
+                    max_clip_end[audio_path] = max(max_clip_end.get(audio_path, 0.0), end)
+            if overlay_uses_remote and "remote-resources" not in overlay_props:
+                errors.append(
+                    f"overlay '{overlay_id}' references remote audio without "
+                    "properties=\"remote-resources\" in the manifest"
+                )
             clip_total += overlay_clip
             declared = durations.get(overlay_id)
             if declared is not None and abs(declared - overlay_clip) > 1.0:

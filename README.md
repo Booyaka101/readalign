@@ -225,7 +225,13 @@ take precedence over this gate when more than one check fails.
 --sidecars/--no-sidecars write WebVTT and align.json next to the output (default: on)
 --dry-run                probe the inputs and print the plan, transcribe nothing
 --narrator NAME          value for the media:narrator metadata
---refine                 sharpen boundaries with the MMS CTC aligner (see below)
+--refine                 sharpen boundaries with a forced aligner (default: MMS_FA)
+--aligner mms|qwen3      forced-alignment backend: qwen3 (Apache-2.0, readalign[qwen3]) or
+                         mms (CC BY-NC 4.0, readalign[refine]); implies --refine
+--granularity LEVEL      SMIL highlight granularity: sentence (default) or word
+--external-audio-base URL
+                         host audio remotely under an http:// or https:// base URL instead
+                         of embedding audio files inside the EPUB
 --device auto|cuda|cpu   where to run the recogniser (default: auto)
 --beam-size N            whisper beam size (default: 5)
 --no-vad                 disable the voice-activity filter
@@ -298,14 +304,31 @@ content documents to XHTML5 with UTF-8 entities and cleaned legacy markup. `read
 records `source_epub_version` and `upgraded_from_epub2`. Pass `--no-upgrade-epub2` if you want
 builds to refuse EPUB 2 inputs instead.
 
-### The optional refine pass
+### Optional forced-alignment refinement (`--aligner qwen3` / `--refine`)
 
-`pip install 'readalign[refine]'` adds torch and torchaudio, and `--refine` then runs a CTC
-forced-alignment pass over each sentence boundary to sharpen it.
+Two opt-in forced-alignment backends can sharpen Whisper's sentence and word boundaries:
 
-**The MMS-300m aligner that pass uses is licensed CC BY-NC 4.0, which means non-commercial use
-only.** It is never downloaded unless you pass `--refine`, nothing in the default path touches
-it, and any run that uses it records the restriction in the report's warnings.
+- **`--aligner qwen3` (Apache-2.0, commercial-safe):** install `pip install 'readalign[qwen3]'`
+  to run `Qwen/Qwen3-ForcedAligner-0.6B` locally over bounded 40-second chunks.
+- **`--refine` / `--aligner mms` (CC BY-NC 4.0, non-commercial only):** install
+  `pip install 'readalign[refine]'` to run torchaudio's `MMS_FA` CTC aligner. It is never
+  downloaded unless requested, and any run that uses it records the non-commercial notice in the
+  report's warnings.
+
+### Word-level Media Overlays (`--granularity word`)
+
+By default (`--granularity sentence`), each sentence gets one `<span id="...">` and one SMIL
+`<par>` node. Pass `--granularity word` to wrap individual words in nested `<span id="...-wN">`
+elements and emit word-level `<par>` timing nodes inside each sentence's `<seq>` using streaming
+SMIL serialization.
+
+### Remote audio manifests (`--external-audio-base URL`)
+
+By default, readalign embeds prepared audio inside the EPUB so it works completely offline. Pass
+`--external-audio-base https://cdn.example.com/books/voyage/` to keep the EPUB lightweight: audio
+tracks are declared in the OPF manifest as absolute remote URLs, omitted from the ZIP archive, and
+each overlay item declares `properties="remote-resources"` per EPUB 3.3. Note that offline and
+retail reading systems may block remote audio.
 
 ## Limitations
 
@@ -317,8 +340,9 @@ it, and any run that uses it records the restriction in the report's warnings.
   in the report.
 - Abridged recordings work, in the sense that the parts that are read get timed and the rest is
   reported as untimed. They will never reach full coverage.
-- Audio is embedded in the EPUB, so the file is as large as the audiobook. Frankenstein at 64 kbps
-  is 205 MB. There is no streaming or external-audio option in this version.
+- By default, audio is embedded in the EPUB, so the file is as large as the audiobook.
+  Frankenstein at 64 kbps is 205 MB. Pass `--external-audio-base <url>` to emit a lightweight
+  EPUB 3 remote audio manifest instead (reader support for remote audio varies).
 - Media overlays preserve all audio between the first aligned sentence's start and the last
   aligned sentence's end. Gaps between sentence timings play under the preceding sentence's
   highlight, including across chapters and audio files. A gap that crosses files gets separate

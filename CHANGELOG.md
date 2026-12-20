@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.6.0 - 2026-12-20
+
+- New: `--aligner qwen3` forced-alignment backend in `readalign.refine` supporting Apache-2.0
+  `Qwen/Qwen3-ForcedAligner-0.6B` behind the optional `readalign[qwen3]` extra, providing a
+  commercial-safe alternative to the `CC BY-NC 4.0` `MMS_FA` backend while preserving the existing
+  `refine()` interface and `--refine` defaults.
+- New: `--granularity word` option in `readalign.smil` and `readalign.package` wrapping readable
+  words in nested `<span id="...-wN">` elements and emitting word-level SMIL `<par>` timing nodes
+  inside sentence `<seq>` containers via streaming `lxml.etree.xmlfile` serialization so peak DOM
+  memory stays bounded on long chapters. Default remains `--granularity sentence`.
+- New: `--external-audio-base URL` option in `readalign.package` for lightweight EPUB 3 remote
+  audio manifests with strict `http://`/`https://` URL validation, `properties="remote-resources"`
+  on SMIL manifest items, and remote manifest validation in `readalign check`.
+
 ## 1.5.1 - 2026-12-20
 
 - Fixed: EPUB 2 OPF upgrade now deduplicates unrefined `dcterms:modified` entries, ignores refined
