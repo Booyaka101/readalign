@@ -730,3 +730,262 @@ def test_end_to_end_aesop_epub2_build_passes_check_and_optional_verify(
         assert opf_root.get("version") == "3.0"
         assert b"<!DOCTYPE html>" in archive.read("EPUB/chapter1.xhtml")
         assert b"<!DOCTYPE html>" in archive.read("EPUB/chapter2.xhtml")
+
+
+def test_dcterms_modified_uniqueness_namespace_and_calendar_validation():
+    opf_xml = b"""<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="2.0" unique-identifier="uid">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/"
+            xmlns:dcterms="http://purl.org/dc/terms/">
+    <dc:identifier id="uid">urn:uuid:mod-test</dc:identifier>
+    <dc:title>Modified Test</dc:title>
+    <dc:language>en</dc:language>
+    <dcterms:modified>2022-04-15T10:20:30Z</dcterms:modified>
+    <meta property="dcterms:modified" refines="#uid">2021-01-01T00:00:00Z</meta>
+    <meta property="dcterms:modified" name="old" content="bad">2020-99-99T99:99:99Z</meta>
+    <meta property="dcterms:modified">  2023-06-07T08:09:10Z  </meta>
+  </metadata>
+  <manifest>
+    <item id="c1" href="c1.xhtml" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine><itemref idref="c1"/></spine>
+</package>
+"""
+    files: dict[str, bytes] = {
+        "content.opf": opf_xml,
+        "c1.xhtml": b"<html><body><p>Body.</p></body></html>",
+    }
+    opf_tree = etree.ElementTree(etree.fromstring(opf_xml))
+    upgrade_epub2_in_memory(opf_tree, "content.opf", files)
+
+    strict = etree.XMLParser(resolve_entities=False)
+    root = etree.fromstring(files["content.opf"], strict)
+    metadata = root.find(f"{{{OPF_NS}}}metadata")
+    # Legacy <dcterms:modified> element in dcterms namespace is removed.
+    assert metadata.findall("{http://purl.org/dc/terms/}modified") == []
+    # Exactly one unrefined dcterms:modified remains, trimmed and valid, with no legacy attrs.
+    unrefined = [
+        m for m in metadata.findall(f"{{{OPF_NS}}}meta")
+        if m.get("property") == "dcterms:modified" and not m.get("refines")
+    ]
+    assert len(unrefined) == 1
+    assert unrefined[0].text == "2023-06-07T08:09:10Z"
+    assert "name" not in unrefined[0].attrib
+    assert "content" not in unrefined[0].attrib
+
+
+def test_dcterms_modified_migrates_from_dcterms_ns_and_ignores_refined_only():
+    opf_xml = b"""<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="2.0" unique-identifier="uid">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/"
+            xmlns:dcterms="http://purl.org/dc/terms/">
+    <dc:identifier id="uid">urn:uuid:mod-migrate</dc:identifier>
+    <dc:title>Migrate Modified</dc:title>
+    <dc:language>en</dc:language>
+    <dcterms:modified>2022-04-15T10:20:30Z</dcterms:modified>
+    <meta property="dcterms:modified" refines="#uid">2021-01-01T00:00:00Z</meta>
+  </metadata>
+  <manifest>
+    <item id="c1" href="c1.xhtml" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine><itemref idref="c1"/></spine>
+</package>
+"""
+    files: dict[str, bytes] = {
+        "content.opf": opf_xml,
+        "c1.xhtml": b"<html><body><p>Body.</p></body></html>",
+    }
+    opf_tree = etree.ElementTree(etree.fromstring(opf_xml))
+    upgrade_epub2_in_memory(opf_tree, "content.opf", files)
+
+    root = opf_tree.getroot()
+    metadata = root.find(f"{{{OPF_NS}}}metadata")
+    unrefined = [
+        m for m in metadata.findall(f"{{{OPF_NS}}}meta")
+        if m.get("property") == "dcterms:modified" and not m.get("refines")
+    ]
+    assert [m.text for m in unrefined] == ["2022-04-15T10:20:30Z"]
+
+
+def test_unique_identifier_cover_properties_refinements_and_guide_hardening():
+    opf_xml = b"""<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version=" 2.0 " unique-identifier="123-bad">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:opf="http://www.idpf.org/2007/opf">
+    <dc:identifier id="empty-id">   </dc:identifier>
+    <dc:identifier id="keep-id">urn:uuid:real-id</dc:identifier>
+    <dc:title>   </dc:title>
+    <dc:title>Real Title</dc:title>
+    <dc:language>en</dc:language>
+    <dc:creator id="c-aut" opf:role="AUT" opf:file-as="Doe, Jane">Jane Doe</dc:creator>
+    <meta refines="#c-aut" property="file-as">Doe, Jane</meta>
+    <dc:date id="d-mod" opf:event="modification">2020-02-02</dc:date>
+    <meta refines="#d-mod" property="dcterms:description">mod date</meta>
+    <dc:date opf:event="publication">2019-01-01</dc:date>
+    <meta name="cover" content="./images/my%20cover.png"/>
+    <meta name="cover" content="missing-cover"/>
+  </metadata>
+  <manifest>
+    <item id="cov" href="images/my cover.png" media-type="image/png" properties="svg"/>
+    <item id="c1" href="c1.xhtml" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine><itemref idref="c1"/></spine>
+  <guide>
+    <reference type="cover" href="images/my%20cover.png"/>
+    <reference type="text" href="c1.xhtml#missing-frag"/>
+    <reference type="toc" href="unmanifested.xhtml"/>
+  </guide>
+</package>
+"""
+    files: dict[str, bytes] = {
+        "content.opf": opf_xml,
+        "images/my cover.png": _TINY_PNG,
+        "unmanifested.xhtml": b"<html><body><p>Unmanifested.</p></body></html>",
+        "c1.xhtml": b"<html><body><p>Chapter text.</p></body></html>",
+    }
+    opf_tree = etree.ElementTree(etree.fromstring(opf_xml))
+    upgrade_epub2_in_memory(opf_tree, "content.opf", files)
+
+    root = opf_tree.getroot()
+    metadata = root.find(f"{{{OPF_NS}}}metadata")
+    # unique-identifier reused existing valid NCName id on non-empty identifier; empty dropped.
+    assert root.get("unique-identifier") == "keep-id"
+    assert [el.text for el in metadata.findall(f"{{{DC_NS}}}identifier")] == ["urn:uuid:real-id"]
+    assert [el.text for el in metadata.findall(f"{{{DC_NS}}}title")] == ["Real Title"]
+
+    # Existing properties on cover image preserved without clobbering or duplicating.
+    cov_item = root.find(f".//{{{OPF_NS}}}item[@id='cov']")
+    assert cov_item.get("properties").split() == ["svg", "cover-image"]
+
+    # Uppercase MARC relator normalized; existing file-as refinement not duplicated;
+    # refinement targeting removed dc:date cleaned up.
+    refinements = [
+        (m.get("refines"), m.get("property"), m.text, m.get("scheme"))
+        for m in metadata.findall(f"{{{OPF_NS}}}meta")
+        if m.get("refines")
+    ]
+    assert ("#c-aut", "role", "aut", "marc:relators") in refinements
+    assert refinements.count(("#c-aut", "file-as", "Doe, Jane", None)) == 1
+    assert not any(ref == "#d-mod" for ref, _, _, _ in refinements)
+
+    # Guide drops image and unmanifested targets, strips dangling fragment on valid target.
+    refs = root.findall(f".//{{{OPF_NS}}}guide/{{{OPF_NS}}}reference")
+    assert [(r.get("type"), r.get("href")) for r in refs] == [("text", "c1.xhtml")]
+
+
+def test_ncx_entities_url_encoding_and_existing_nav_cleans_bad_spine_toc():
+    opf_xml = b"""<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="2.0" unique-identifier="uid">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:identifier id="uid">urn:uuid:ncx-ent</dc:identifier>
+    <dc:title>NCX Entities</dc:title>
+    <dc:language>en</dc:language>
+  </metadata>
+  <manifest>
+    <item id="ncx" href="ncx/toc.ncx" media-type="application/x-dtbncx+xml"/>
+    <item id="c1" href="Text/Chapter%20One.xhtml" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine toc="ncx"><itemref idref="c1"/></spine>
+</package>
+"""
+    ncx_xml = (
+        '<?xml version="1.0" encoding="windows-1252"?>\n'
+        '<!DOCTYPE ncx PUBLIC "-//NISO//DTD ncx 2005-1//EN" '
+        '"http://www.daisy.org/z3986/2005/ncx-2005-1.dtd">\n'
+        '<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1">\n'
+        "  <navMap>\n"
+        '    <navPoint id="p1" playOrder="1">\n'
+        "      <navLabel><text>Part One &mdash; Caf\xe9 &rsquo;99</text></navLabel>\n"
+        '      <content src="../Text/Chapter%20One.xhtml#sec1"/>\n'
+        "    </navPoint>\n"
+        '    <navPoint id="p2" playOrder="2">\n'
+        "      <navLabel><text>   </text></navLabel>\n"
+        '      <content src="../Text/Chapter%20One.xhtml"/>\n'
+        "    </navPoint>\n"
+        "  </navMap>\n"
+        "</ncx>\n"
+    ).encode("cp1252")
+    ch1 = (
+        b"\xef\xbb\xbf"
+        b'<html xmlns="http://www.w3.org/1999/xhtml" xml:lang="fr">'
+        b'<head profile="http://example.org/profile">'
+        b'<meta http-equiv="Content-Style-Type" content="text/css"/>'
+        b'<meta name="DC.Date" scheme="W3CDTF" content="2020-01-01"/>'
+        b"<title>Chapitre Un</title>"
+        b"</head>"
+        b"<body>"
+        b'<h1 id="sec1">Chapitre Un</h1>'
+        b'<p id="">Empty id paragraph.</p>'
+        b'<p id="has space">Spaced id paragraph.</p>'
+        b'<form action="#"><input type="text" align="left"/></form>'
+        b"</body></html>"
+    )
+    files: dict[str, bytes] = {
+        "OEBPS/content.opf": opf_xml,
+        "OEBPS/ncx/toc.ncx": ncx_xml,
+        "OEBPS/Text/Chapter One.xhtml": ch1,
+    }
+    opf_tree = etree.ElementTree(etree.fromstring(opf_xml))
+    result = upgrade_epub2_in_memory(opf_tree, "OEBPS/content.opf", files)
+
+    strict = etree.XMLParser(resolve_entities=False)
+    nav_root = etree.fromstring(files["OEBPS/nav.xhtml"], strict)
+    links = [(a.get("href"), a.text) for a in nav_root.findall(f".//{{{XHTML_NS}}}a")]
+    assert links == [
+        ("Text/Chapter%20One.xhtml#sec1", "Part One \u2014 Caf\xe9 \u201999"),
+        ("Text/Chapter%20One.xhtml", "Chapter One"),
+    ]
+
+    ch1_root = etree.fromstring(files["OEBPS/Text/Chapter One.xhtml"], strict)
+    # Document's own xml:lang="fr" preserved and mirrored onto lang.
+    assert ch1_root.get(f"{{{XML_NS}}}lang") == "fr"
+    assert ch1_root.get("lang") == "fr"
+    head = ch1_root.find(f"{{{XHTML_NS}}}head")
+    assert "profile" not in head.attrib
+    assert not any(
+        (m.get("http-equiv") or "").lower() == "content-style-type"
+        for m in head.findall(f"{{{XHTML_NS}}}meta")
+    )
+    assert not any("scheme" in m.attrib for m in head.findall(f"{{{XHTML_NS}}}meta"))
+    # Empty id removed, whitespace id normalized, <form> triggers properties="scripted".
+    all_ids = [el.get("id") for el in ch1_root.iter() if "id" in el.attrib]
+    assert "" not in all_ids
+    assert "has-space" in all_ids
+    c1_item = opf_tree.getroot().find(f".//{{{OPF_NS}}}item[@id='c1']")
+    assert "scripted" in (c1_item.get("properties") or "").split()
+    assert "OEBPS/Text/Chapter One.xhtml" not in result.reencoded_docs
+
+    # Existing nav document still cleans up invalid spine/@toc.
+    opf_existing_nav = b"""<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="2.0" unique-identifier="uid">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:identifier id="uid">urn:uuid:bad-toc</dc:identifier>
+    <dc:title>Bad Toc With Nav</dc:title>
+    <dc:language>en</dc:language>
+  </metadata>
+  <manifest>
+    <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+    <item id="c1" href="c1.xhtml" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine toc="c1"><itemref idref="c1"/></spine>
+</package>
+"""
+    files2: dict[str, bytes] = {
+        "content.opf": opf_existing_nav,
+        "nav.xhtml": (
+            b'<html xmlns="http://www.w3.org/1999/xhtml" '
+            b'xmlns:epub="http://www.idpf.org/2007/ops">'
+            b'<head><title>TOC</title></head>'
+            b'<body><nav epub:type="toc"><ol><li><a href="c1.xhtml">One</a></li></ol></nav>'
+            b"</body></html>"
+        ),
+        "c1.xhtml": b"<html><body><p>Hello.</p></body></html>",
+    }
+    tree2 = etree.ElementTree(etree.fromstring(opf_existing_nav))
+    upgrade_epub2_in_memory(tree2, "content.opf", files2)
+    assert tree2.getroot().find(f"{{{OPF_NS}}}spine").get("toc") is None
+
+    # Empty spine/@toc="" is also removed.
+    opf_empty_toc = opf_existing_nav.replace(b'toc="c1"', b'toc=""')
+    tree3 = etree.ElementTree(etree.fromstring(opf_empty_toc))
+    upgrade_epub2_in_memory(tree3, "content.opf", dict(files2))
+    assert "toc" not in tree3.getroot().find(f"{{{OPF_NS}}}spine").attrib
