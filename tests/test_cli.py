@@ -26,6 +26,9 @@ def test_defaults_match_the_documented_ones():
     assert args.split_chapters == "auto"
     assert args.max_track_minutes == 45
     assert args.upgrade_epub2 is True
+    assert args.aligner is None
+    assert args.granularity == "sentence"
+    assert args.external_audio_base is None
 
 
 def test_split_chapters_options_and_validation(tmp_path, capsys):
@@ -60,6 +63,92 @@ def test_unknown_audio_format_is_an_argparse_error():
         build_parser().parse_args(["build", "--audio", "a", "--epub", "b", "--out", "c",
                                   "--audio-format", "wav"])
     assert error.value.code == 2
+
+
+def test_new_cli_flags_parse_and_validate_external_audio_base(tmp_path, capsys):
+    args = build_parser().parse_args([
+        "build", "--audio", "a", "--epub", "b", "--out", "c",
+        "--aligner", "qwen3",
+        "--granularity", "word",
+        "--external-audio-base", "https://cdn.example.com/books/test",
+    ])
+    assert args.aligner == "qwen3"
+    assert args.granularity == "word"
+    assert args.external_audio_base == "https://cdn.example.com/books/test"
+
+    with pytest.raises(SystemExit) as bad_aligner:
+        build_parser().parse_args([
+            "build", "--audio", "a", "--epub", "b", "--out", "c", "--aligner", "unknown",
+        ])
+    assert bad_aligner.value.code == 2
+
+    with pytest.raises(SystemExit) as bad_gran:
+        build_parser().parse_args([
+            "build", "--audio", "a", "--epub", "b", "--out", "c", "--granularity", "char",
+        ])
+    assert bad_gran.value.code == 2
+
+    code = main([
+        "build", "--audio", "unused", "--epub", "unused",
+        "--out", str(tmp_path / "out.epub"),
+        "--external-audio-base", "ftp://not-allowed.example.com/audio",
+    ])
+    assert code == 1
+    assert "--external-audio-base" in capsys.readouterr().err
+
+
+@pytest.mark.skipif(not has_ffmpeg, reason="ffmpeg is needed")
+def test_cli_aligner_qwen3_word_granularity_and_external_audio_end_to_end(tmp_path, monkeypatch):
+    from conftest import speak
+    from readalign import refine as refine_mod
+    from readalign.cli import check_epub
+    from readalign.epub import load_epub
+    from test_output import silent_mp3
+
+    epub = build_epub(str(tmp_path / "book.epub"))
+    package = load_epub(epub)
+    words = speak([sentence for doc in package.docs for sentence in doc.sentences])
+    audio = silent_mp3(tmp_path / "narration.mp3", words[-1].end + 2.0)
+
+    monkeypatch.setattr(
+        "readalign.asr.transcribe_tracks",
+        lambda *a, **k: (
+            words,
+            {"cached_tracks": 0, "seconds": 0, "device": "test", "language": "en"},
+        ),
+    )
+
+    called = {}
+
+    def fake_refine(result, tracks, *, device="auto", aligner="mms", language=None, log=print):
+        called["aligner"] = aligner
+        called["language"] = language
+        return {
+            "aligner": aligner,
+            "model": refine_mod.QWEN3_MODEL_ID,
+            "device": "cpu",
+            "adjusted": len(result.timed),
+            "failed_chunks": 0,
+            "mean_shift": 0.01,
+            "licence": refine_mod.QWEN3_LICENCE_NOTE,
+        }
+
+    monkeypatch.setattr(refine_mod, "refine", fake_refine)
+    out = tmp_path / "qwen-word-remote.epub"
+    code = main([
+        "build", "--audio", str(audio), "--epub", epub, "--out", str(out),
+        "--aligner", "qwen3",
+        "--granularity", "word",
+        "--external-audio-base", "https://cdn.example.com/voyage",
+    ])
+    assert code == 0
+    assert called == {"aligner": "qwen3", "language": "en"}
+    assert check_epub(str(out), probe_audio=True)["ok"]
+    report = json.loads((tmp_path / "readalign-report.json").read_text(encoding="utf-8"))
+    assert report["granularity"] == "word"
+    assert report["external_audio_base"] == "https://cdn.example.com/voyage/"
+    assert report["asr"]["refine"]["aligner"] == "qwen3"
+    assert not any("CC BY-NC" in warning for warning in report["warnings"])
 
 
 @pytest.mark.parametrize("protected", ["ebook", "output", "report"])

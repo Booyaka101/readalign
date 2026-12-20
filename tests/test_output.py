@@ -16,8 +16,15 @@ from readalign.align import TimedSentence, align
 from readalign.cli import check_epub
 from readalign.clock import parse_clock
 from readalign.epub import OPF_NS, load_epub, local_name
+from readalign.errors import InputError
 from readalign.members import ArchiveMember, SourceFile
-from readalign.package import ACTIVE_CLASS, build_output, ensure_mimetype, write_epub
+from readalign.package import (
+    ACTIVE_CLASS,
+    build_output,
+    ensure_mimetype,
+    validate_external_audio_base,
+    write_epub,
+)
 from readalign.smil import EPUB_NS, SMIL_NS
 
 has_ffmpeg = shutil.which("ffmpeg") and shutil.which("ffprobe")
@@ -582,3 +589,134 @@ def test_generated_resources_preserve_unrelated_existing_audio_and_css(aligned):
     assert summary["audio_hrefs"][1] == "audio/part001.2.mp3"
     assert "EPUB/css/readalign.2.css" in files
     assert {"original-audio", "original-css"} <= set(package.manifest)
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("https://cdn.example.com/books/voyage", "https://cdn.example.com/books/voyage/"),
+        ("https://cdn.example.com/books/voyage/", "https://cdn.example.com/books/voyage/"),
+        ("http://localhost:8080/audio", "http://localhost:8080/audio/"),
+    ],
+)
+def test_validate_external_audio_base_accepts_http_and_https(raw, expected):
+    assert validate_external_audio_base(raw) == expected
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "",
+        "   ",
+        "file:///tmp/audio",
+        "ftp://cdn.example.com/audio",
+        "javascript:alert(1)",
+        "data:audio/mpeg;base64,AAAA",
+        "/relative/audio/path",
+        "https:///missing-host",
+        "https://cdn.example.com/audio?token=secret",
+        "https://cdn.example.com/audio#frag",
+        "https://cdn.example.com/audio with space",
+    ],
+)
+def test_validate_external_audio_base_rejects_unsafe_or_malformed_urls(bad_url):
+    with pytest.raises(InputError):
+        validate_external_audio_base(bad_url)
+
+
+def test_external_audio_base_emits_lightweight_remote_manifest_and_passes_check(aligned, tmp_path):
+    package, _, tracks, entries = aligned
+    files, summary = build_output(
+        package,
+        entries,
+        tracks,
+        external_audio_base="https://cdn.example.com/books/voyage",
+    )
+    assert summary["external_audio_base"] == "https://cdn.example.com/books/voyage/"
+    assert summary["audio_hrefs"] == {1: "https://cdn.example.com/books/voyage/part001.mp3"}
+    # No embedded audio payloads are added to the ZIP archive.
+    assert not any(name.endswith((".mp3", ".m4a", ".opus")) for name in files)
+
+    opf = etree.fromstring(files[package.opf_path])
+    items = {item.get("id"): item for item in opf.iter(f"{{{OPF_NS}}}item")}
+    assert items["readalign-audio-001"].get("href") == "https://cdn.example.com/books/voyage/part001.mp3"
+    assert items["readalign-audio-001"].get("media-type") == "audio/mpeg"
+
+    smil_items = [
+        item for item in items.values() if item.get("media-type") == "application/smil+xml"
+    ]
+    assert len(smil_items) == 2
+    assert all("remote-resources" in (item.get("properties") or "").split() for item in smil_items)
+
+    smil_name = next(name for name in files if name.endswith("chapter1.smil"))
+    smil_root = etree.fromstring(files[smil_name])
+    audio_srcs = {a.get("src") for a in smil_root.iter(f"{{{SMIL_NS}}}audio")}
+    assert audio_srcs == {"https://cdn.example.com/books/voyage/part001.mp3"}
+
+    ensure_mimetype(files)
+    out = str(tmp_path / "remote.epub")
+    write_epub(out, files, package.order)
+    findings = check_epub(out, probe_audio=True)
+    assert findings["ok"]
+    assert findings["errors"] == []
+    assert findings["warnings"] == []
+
+    # Rebuilding over the remote-audio EPUB replaces remote audio manifest items cleanly.
+    reloaded = load_epub(out)
+    _, fresh_entries = entries_for(reloaded, tracks)
+    rebuilt_files, _ = build_output(
+        reloaded,
+        fresh_entries,
+        tracks,
+        external_audio_base="https://cdn2.example.com/audio/",
+    )
+    rebuilt_opf = etree.fromstring(rebuilt_files[reloaded.opf_path])
+    remote_audio_hrefs = [
+        item.get("href")
+        for item in rebuilt_opf.iter(f"{{{OPF_NS}}}item")
+        if (item.get("media-type") or "").startswith("audio/")
+    ]
+    assert remote_audio_hrefs == ["https://cdn2.example.com/audio/part001.mp3"]
+
+
+def test_check_rejects_remote_overlay_missing_remote_resources_property(aligned, tmp_path):
+    package, _, tracks, entries = aligned
+    files, _ = build_output(
+        package,
+        entries,
+        tracks,
+        external_audio_base="https://cdn.example.com/audio/",
+    )
+    opf = etree.fromstring(files[package.opf_path])
+    for item in opf.iter(f"{{{OPF_NS}}}item"):
+        if item.get("media-type") == "application/smil+xml" and "properties" in item.attrib:
+            del item.attrib["properties"]
+    files[package.opf_path] = etree.tostring(opf, xml_declaration=True, encoding="utf-8")
+    ensure_mimetype(files)
+    out = str(tmp_path / "missing-prop.epub")
+    write_epub(out, files, package.order)
+    findings = check_epub(out, probe_audio=False)
+    assert not findings["ok"]
+    assert any("remote-resources" in err for err in findings["errors"])
+
+
+def test_word_granularity_combined_with_external_audio_passes_check(aligned, tmp_path):
+    package, result, tracks, entries = aligned
+    files, summary = build_output(
+        package,
+        entries,
+        tracks,
+        granularity="word",
+        external_audio_base="https://cdn.example.com/word-book/",
+    )
+    assert summary["granularity"] == "word"
+    assert not any(name.endswith((".mp3", ".m4a", ".opus")) for name in files)
+    ensure_mimetype(files)
+    out = str(tmp_path / "word-remote.epub")
+    write_epub(out, files, package.order)
+    findings = check_epub(out, probe_audio=False)
+    assert findings["ok"]
+    assert findings["errors"] == []
+    assert findings["warnings"] == []
+    total_words = sum(len(entry.sentence.words) for entry in result.timed)
+    assert findings["clips"] == total_words

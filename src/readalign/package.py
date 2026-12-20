@@ -12,7 +12,7 @@ import posixpath
 import shutil
 import zipfile
 import zlib
-from urllib.parse import quote, unquote
+from urllib.parse import quote, unquote, urlsplit
 
 from lxml import etree
 
@@ -30,7 +30,15 @@ from .epub import (
 from .errors import InputError
 from .fs import atomic_output, ensure_directory, unique_filenames
 from .members import Member, MemberReader, SourceFile
-from .smil import build_smil, continuous_clips, overlay_duration, relative_href
+from .smil import (
+    GRANULARITIES,
+    annotate_word_spans,
+    build_smil,
+    continuous_clips,
+    is_remote_url,
+    overlay_duration,
+    relative_href,
+)
 
 AUDIO_DIR = "audio"
 OVERLAY_DIR = "media-overlays"
@@ -71,34 +79,67 @@ def _free_id(package: EpubPackage, base: str) -> str:
     return free_id(package.manifest, base)
 
 
+def validate_external_audio_base(url: str) -> str:
+    """Validate and normalise ``--external-audio-base`` for EPUB 3 remote audio manifests."""
+    raw = (url or "").strip()
+    if not raw:
+        raise InputError("--external-audio-base must be a non-empty http:// or https:// URL")
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw):
+        raise InputError(
+            f"--external-audio-base cannot contain whitespace or control characters: {raw!r}"
+        )
+    parts = urlsplit(raw)
+    scheme = parts.scheme.lower()
+    if scheme not in {"http", "https"}:
+        raise InputError(
+            f"--external-audio-base must use the http:// or https:// scheme (got {raw!r})"
+        )
+    if not parts.netloc or not parts.hostname:
+        raise InputError(f"--external-audio-base must include a host name (got {raw!r})")
+    if parts.query or parts.fragment:
+        raise InputError(
+            "--external-audio-base must not contain a query string or fragment; "
+            f"track filenames are appended to its path (got {raw!r})"
+        )
+    return raw if raw.endswith("/") else raw + "/"
+
+
 def _add_manifest_item(
-    package: EpubPackage, manifest: etree._Element, item_id: str, href: str, media_type: str
+    package: EpubPackage,
+    manifest: etree._Element,
+    item_id: str,
+    href: str,
+    media_type: str,
+    *,
+    properties: str | None = None,
 ) -> etree._Element:
     element = etree.SubElement(manifest, f"{{{OPF_NS}}}item")
     element.set("id", item_id)
     element.set("href", href)
     element.set("media-type", media_type)
+    if properties:
+        element.set("properties", properties)
     # Registered in package.manifest as well, or _free_id cannot see ids this build added and
     # hands the same id out twice.
     package.manifest[item_id] = ManifestItem(
-        id=item_id, href=href, media_type=media_type, properties=None, element=element
+        id=item_id, href=href, media_type=media_type, properties=properties, element=element
     )
     return element
 
 
-def _is_previous_audio(package: EpubPackage, zip_path: str) -> bool:
-    """Whether an archive member is audio a previous readalign run embedded."""
-    return any(
-        item.id.startswith("readalign-audio-") and item.media_type.startswith("audio/")
-        and package.resolve(item.href) == zip_path
-        for item in package.manifest.values()
-    )
+def _is_previous_audio_item(item: ManifestItem) -> bool:
+    """Whether a manifest item is audio a previous readalign run added (embedded or remote)."""
+    return item.id.startswith("readalign-audio-") and item.media_type.startswith("audio/")
 
 
 def _free_resource_href(package: EpubPackage, files: Member, href: str) -> str:
     """Do not overwrite unrelated resources that happen to use a generated filename."""
     reserved = {path.casefold() for path in files}
-    reserved.update(package.resolve(item.href).casefold() for item in package.manifest.values())
+    reserved.update(
+        package.resolve(item.href).casefold()
+        for item in package.manifest.values()
+        if not is_remote_url(item.href)
+    )
     return free_resource_href(package.opf_dir, reserved, href)
 
 
@@ -106,12 +147,11 @@ def _strip_previous_run(package: EpubPackage, manifest: etree._Element) -> set[s
     """Drop a previous run's overlays and audio, so a re-run replaces rather than stacks."""
     removed: set[str] = set()
     for item in list(package.manifest.values()):
-        if item.media_type == "application/smil+xml" or _is_previous_audio(
-            package, package.resolve(item.href)
-        ):
+        if item.media_type == "application/smil+xml" or _is_previous_audio_item(item):
             manifest.remove(item.element)
             package.manifest.pop(item.id, None)
-            removed.add(package.resolve(item.href))
+            if not is_remote_url(item.href):
+                removed.add(package.resolve(item.href))
         elif item.element.get("media-overlay"):
             del item.element.attrib["media-overlay"]
     return removed
@@ -192,8 +232,20 @@ def build_output(
     tracks: list[AudioTrack],
     *,
     narrator: str | None = None,
+    granularity: str = "sentence",
+    external_audio_base: str | None = None,
 ) -> tuple[Member, dict]:
     """Produce the member-name-to-bytes map of the output EPUB, and a summary of what changed."""
+    if granularity not in GRANULARITIES:
+        raise InputError(
+            f"unknown SMIL granularity '{granularity}': expected one of {', '.join(GRANULARITIES)}"
+        )
+    remote_base = (
+        validate_external_audio_base(external_audio_base)
+        if external_audio_base is not None
+        else None
+    )
+
     # Normalize across the whole spine, not separately per chapter: readers also
     # skip unreferenced audio between two different overlay documents.
     entries = continuous_clips([
@@ -226,19 +278,33 @@ def build_output(
     for index in used_tracks:
         track = by_index[index]
         suffix = os.path.splitext(track.path)[1].lower()
-        href = _free_resource_href(package, files, posixpath.join(AUDIO_DIR,
-                                                               f"part{index:03d}{suffix}"))
-        zip_path = package.resolve(href)
-        audio_paths[index] = zip_path
-        audio_hrefs[index] = href
-        files[zip_path] = SourceFile(track.path)
-        _add_manifest_item(
-            package,
-            manifest,
-            _free_id(package, f"readalign-audio-{index:03d}"),
-            href,
-            _MEDIA_TYPES_BY_SUFFIX.get(suffix, track.media_type),
-        )
+        media_type = _MEDIA_TYPES_BY_SUFFIX.get(suffix, track.media_type)
+        if remote_base is not None:
+            remote_href = f"{remote_base}{quote(f'part{index:03d}{suffix}')}"
+            audio_paths[index] = remote_href
+            audio_hrefs[index] = remote_href
+            _add_manifest_item(
+                package,
+                manifest,
+                _free_id(package, f"readalign-audio-{index:03d}"),
+                remote_href,
+                media_type,
+            )
+        else:
+            href = _free_resource_href(
+                package, files, posixpath.join(AUDIO_DIR, f"part{index:03d}{suffix}")
+            )
+            zip_path = package.resolve(href)
+            audio_paths[index] = zip_path
+            audio_hrefs[index] = href
+            files[zip_path] = SourceFile(track.path)
+            _add_manifest_item(
+                package,
+                manifest,
+                _free_id(package, f"readalign-audio-{index:03d}"),
+                href,
+                media_type,
+            )
 
     css_href = _free_resource_href(package, files, posixpath.join("css", "readalign.css"))
     css_path = package.resolve(css_href)
@@ -251,17 +317,36 @@ def build_output(
         posixpath.splitext(posixpath.basename(doc.zip_path))[0] + ".smil"
         for doc in package.docs
     ])
+    overlay_properties = "remote-resources" if remote_base is not None else None
     for doc, name in zip(package.docs, overlay_names, strict=True):
-        entries = entries_by_doc.get(doc.manifest_id) or []
-        if not entries:
+        doc_entries = entries_by_doc.get(doc.manifest_id) or []
+        if not doc_entries:
             continue
+        word_ids_by_sentence = (
+            annotate_word_spans(doc.tree, doc_entries) if granularity == "word" else None
+        )
         href = _free_resource_href(package, files, quote(posixpath.join(OVERLAY_DIR, name)))
         smil_path = package.resolve(href)
-        files[smil_path] = build_smil(smil_path, doc.zip_path, entries, by_index, audio_paths)
+        files[smil_path] = build_smil(
+            smil_path,
+            doc.zip_path,
+            doc_entries,
+            by_index,
+            audio_paths,
+            granularity=granularity,
+            word_ids_by_sentence=word_ids_by_sentence,
+        )
         overlay_id = _free_id(package, f"readalign-smil-{doc.manifest_id}")
-        _add_manifest_item(package, manifest, overlay_id, href, "application/smil+xml")
+        _add_manifest_item(
+            package,
+            manifest,
+            overlay_id,
+            href,
+            "application/smil+xml",
+            properties=overlay_properties,
+        )
         package.manifest[doc.manifest_id].element.set("media-overlay", overlay_id)
-        duration = overlay_duration(entries, by_index)
+        duration = overlay_duration(doc_entries, by_index)
         overlays.append((overlay_id, duration))
         total += duration
 
@@ -285,6 +370,8 @@ def build_output(
         "audio_files": len(audio_paths),
         "audio_hrefs": audio_hrefs,
         "active_class": ACTIVE_CLASS,
+        "granularity": granularity,
+        **({"external_audio_base": remote_base} if remote_base is not None else {}),
     }
     return files, summary
 

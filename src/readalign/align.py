@@ -34,6 +34,19 @@ CONFIDENT = 0.5
 
 
 @dataclass
+class TimedWord:
+    """One timed word inside a sentence, in absolute book time."""
+
+    word_index: int
+    text: str
+    start: float
+    end: float
+    track_index: int
+    interpolated: bool = False
+    fragment_id: str = ""
+
+
+@dataclass
 class TimedSentence:
     sentence: Sentence
     start: float
@@ -46,6 +59,7 @@ class TimedSentence:
     #: anchored on its own narrated words has a drift of zero.
     drift: float = 0.0
     clamped: bool = False
+    word_timings: list[TimedWord] = field(default_factory=list)
 
 
 @dataclass
@@ -202,9 +216,11 @@ def align(
     book_tokens: list[str] = []
     book_raw: list[str] = []
     sentence_spans: list[tuple[int, int]] = []
+    sentence_origins: list[list[int]] = []
     for sentence in sentences:
         tokens, origins = tokenize_words(sentence.words)
         sentence_spans.append((len(book_tokens), len(book_tokens) + len(tokens)))
+        sentence_origins.append(origins)
         book_tokens.extend(tokens)
         # The raw word behind every token, so the report can quote the book's own spelling.
         book_raw.extend(sentence.words[origin] for origin in origins)
@@ -261,12 +277,31 @@ def align(
         last_word = words[asr_origin[matched[-1]]]
         confidence = len(matched) / (end_token - start_token)
         track = _track_for(tracks, first_word.start)
+        sent_start = first_word.start
+        sent_end = max(last_word.end, first_word.start + 0.05)
+        word_anchors: dict[int, tuple[float, float]] = {}
+        origins = sentence_origins[index]
+        for offset, position in enumerate(range(start_token, end_token)):
+            asr_pos = mapping[position]
+            if asr_pos < 0:
+                continue
+            spoken = words[asr_origin[asr_pos]]
+            word_idx = origins[offset]
+            if word_idx in word_anchors:
+                prev_s, prev_e = word_anchors[word_idx]
+                word_anchors[word_idx] = (min(prev_s, spoken.start), max(prev_e, spoken.end))
+            else:
+                word_anchors[word_idx] = (spoken.start, spoken.end)
+        word_timings = _build_sentence_word_timings(
+            sentence, sent_start, sent_end, word_anchors, tracks
+        )
         timed[index] = TimedSentence(
             sentence=sentence,
-            start=first_word.start,
-            end=max(last_word.end, first_word.start + 0.05),
+            start=sent_start,
+            end=sent_end,
             confidence=round(min(1.0, confidence), 4),
             track_index=track.index,
+            word_timings=word_timings,
         )
 
     _interpolate_gaps(sentences, sentence_spans, timed, tracks, first_match, last_match)
@@ -283,6 +318,91 @@ def align(
         1 for index, _ in enumerate(sentences) if sentence_spans[index][0] > last_match
     )
     return result
+
+
+def _build_sentence_word_timings(
+    sentence: Sentence,
+    sent_start: float,
+    sent_end: float,
+    anchors: dict[int, tuple[float, float]],
+    tracks: list[AudioTrack],
+) -> list[TimedWord]:
+    """Derive monotonic per-word timings inside ``[sent_start, sent_end]`` from anchored words."""
+    words = sentence.words
+    if not words:
+        return []
+    count = len(words)
+    starts: list[float | None] = [None] * count
+    ends: list[float | None] = [None] * count
+    interpolated: list[bool] = [True] * count
+    for idx, (w_start, w_end) in anchors.items():
+        if 0 <= idx < count:
+            clamped_s = max(sent_start, min(w_start, sent_end))
+            clamped_e = max(clamped_s, min(w_end, sent_end))
+            starts[idx] = clamped_s
+            ends[idx] = clamped_e
+            interpolated[idx] = False
+
+    # Fill gaps between anchored words proportionally by character weight.
+    idx = 0
+    while idx < count:
+        if starts[idx] is not None:
+            idx += 1
+            continue
+        run_start = idx
+        while idx < count and starts[idx] is None:
+            idx += 1
+        run_end = idx
+        left_t = (
+            ends[run_start - 1]
+            if run_start > 0 and ends[run_start - 1] is not None
+            else sent_start
+        )
+        right_t = starts[run_end] if run_end < count and starts[run_end] is not None else sent_end
+        if right_t < left_t:
+            right_t = left_t
+        weights = [max(1, len(words[pos])) for pos in range(run_start, run_end)]
+        total_weight = sum(weights)
+        cursor = left_t
+        for offset, weight in enumerate(weights):
+            pos = run_start + offset
+            span = (right_t - left_t) * (weight / total_weight)
+            starts[pos] = cursor
+            ends[pos] = cursor + span
+            cursor += span
+
+    result: list[TimedWord] = []
+    prev_end = sent_start
+    for pos, text in enumerate(words):
+        w_start = max(prev_end, starts[pos] if starts[pos] is not None else prev_end)
+        w_end = max(w_start, ends[pos] if ends[pos] is not None else w_start)
+        w_start = min(w_start, sent_end)
+        w_end = min(max(w_end, w_start), sent_end)
+        track = _track_for(tracks, w_start)
+        result.append(
+            TimedWord(
+                word_index=pos,
+                text=text,
+                start=w_start,
+                end=w_end,
+                track_index=track.index,
+                interpolated=interpolated[pos],
+            )
+        )
+        prev_end = w_end
+    return result
+
+
+def _clamp_word_timings(entry: TimedSentence, track: AudioTrack) -> None:
+    """Keep per-word timings inside their parent sentence's monotonic track bounds."""
+    if not entry.word_timings:
+        return
+    prev = entry.start
+    for word in entry.word_timings:
+        word.start = max(entry.start, prev, min(word.start, entry.end))
+        word.end = max(word.start, min(word.end, entry.end))
+        word.track_index = track.index
+        prev = word.end
 
 
 def _interpolate_gaps(
@@ -315,14 +435,16 @@ def _interpolate_gaps(
         start = previous.end + window * (start_token - span_start) / total
         end = previous.end + window * (end_token - span_start) / total
         track = _track_for(tracks, start)
+        sent_end = max(end, start + 0.05)
         timed[index] = TimedSentence(
             sentence=sentence,
             start=start,
-            end=max(end, start + 0.05),
+            end=sent_end,
             confidence=0.0,
             track_index=track.index,
             interpolated=True,
             drift=round(window, 3),
+            word_timings=_build_sentence_word_timings(sentence, start, sent_end, {}, tracks),
         )
 
 
@@ -355,5 +477,6 @@ def enforce_monotonic(
                 entry.clamped = True
         if entry.end <= entry.start:
             entry.start = max(track.offset, previous_start, entry.end - 0.05)
+        _clamp_word_timings(entry, track)
         previous_start = entry.start
         previous_end = entry.end
