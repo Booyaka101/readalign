@@ -310,3 +310,48 @@ def test_word_granularity_long_chapter_dom_memory_stays_bounded(tmp_path):
         par.find(f"{{{SMIL_NS}}}text").get("src").rsplit("#", 1)[1] in doc_ids
         for par in pars[::50]
     )
+
+
+def test_word_granularity_atomic_only_container_falls_back_to_sentence_id(tmp_path):
+    chapters = [
+        (
+            "Atomic",
+            '<p id="s-svg"><svg xmlns="http://www.w3.org/2000/svg"><text>Map</text></svg></p>'
+            "<p>Normal narrated sentence.</p>",
+        )
+    ]
+    package = load_epub(build_epub(str(tmp_path / "atomic.epub"), chapters=chapters))
+    doc = package.docs[0]
+    tracks = make_tracks([20.0])
+    by_index = {1: tracks[0]}
+    from readalign.epub import Sentence
+
+    svg_sentence = Sentence(
+        doc_index=0,
+        index=0,
+        fragment_id="s-svg",
+        text="Map",
+        words=["Map"],
+    )
+    entries = [
+        TimedSentence(svg_sentence, 1.0, 2.5, 1.0, 1),
+        TimedSentence(doc.sentences[0], 3.0, 5.0, 1.0, 1),
+    ]
+    clips = continuous_clips(entries, tracks)
+    word_ids = annotate_word_spans(doc.tree, clips)
+    assert word_ids["s-svg"] == []
+
+    smil_bytes = build_smil(
+        "EPUB/media-overlays/chapter1.smil",
+        doc.zip_path,
+        clips,
+        by_index,
+        {1: "EPUB/audio/part001.mp3"},
+        granularity="word",
+        word_ids_by_sentence=word_ids,
+    )
+    root = etree.fromstring(smil_bytes)
+    doc_ids = element_ids(doc.tree)
+    srcs = [text.get("src").rsplit("#", 1)[1] for text in root.iter(f"{{{SMIL_NS}}}text")]
+    assert srcs[0] == "s-svg"
+    assert all(frag in doc_ids for frag in srcs)

@@ -24,7 +24,15 @@ from lxml import etree
 from .align import TimedSentence
 from .audio import AudioTrack
 from .clock import format_clock
-from .epub import _ATOMIC_TAGS, _SKIP_TAGS, _is_marker, _unique_id, local_name
+from .epub import (
+    _ATOMIC_TAGS,
+    _SKIP_TAGS,
+    _fill,
+    _is_marker,
+    _namespace_of,
+    _unique_id,
+    local_name,
+)
 from .errors import InputError
 
 SMIL_NS = "http://www.w3.org/ns/SMIL"
@@ -104,13 +112,6 @@ def _clip_milliseconds(entry: TimedSentence, track: AudioTrack) -> tuple[int, in
     return round((entry.start - track.offset) * 1000), round((entry.end - track.offset) * 1000)
 
 
-def _namespace_prefix(element: etree._Element) -> str:
-    tag = element.tag
-    if isinstance(tag, str) and tag.startswith("{"):
-        return tag[: tag.index("}") + 1]
-    return ""
-
-
 def _wrap_text_tokens(
     text: str,
     base_id: str,
@@ -131,23 +132,6 @@ def _wrap_text_tokens(
             word_ids.append(word_id)
             pieces.append(span)
     return pieces
-
-
-def _rebuild_children(container: etree._Element, pieces: list[str | etree._Element]) -> None:
-    container.text = None
-    for child in list(container):
-        container.remove(child)
-    for piece in pieces:
-        if isinstance(piece, str):
-            if not piece:
-                continue
-            if len(container):
-                container[-1].tail = (container[-1].tail or "") + piece
-            else:
-                container.text = (container.text or "") + piece
-        else:
-            piece.tail = None
-            container.append(piece)
 
 
 def _wrap_words_in_element(
@@ -172,7 +156,7 @@ def _wrap_words_in_element(
         pieces.append(child)
         if tail:
             pieces.extend(_wrap_text_tokens(tail, base_id, namespace, taken, word_ids))
-    _rebuild_children(element, pieces)
+    _fill(element, pieces)
 
 
 def annotate_word_spans(
@@ -200,7 +184,7 @@ def annotate_word_spans(
         container = id_map.get(sentence_id)
         if container is None:
             continue
-        namespace = _namespace_prefix(container)
+        namespace = _namespace_of(container)
         word_ids: list[str] = []
         _wrap_words_in_element(container, sentence_id, namespace, taken, word_ids)
         word_ids_by_sentence[sentence_id] = word_ids
@@ -326,17 +310,14 @@ def _build_smil_word_streaming(
 
                     sentence_id = entry.sentence.fragment_id
                     audio_href = _audio_src(smil_path, audio_paths[entry.track_index])
-                    word_ids = (
-                        word_ids_by_sentence.get(sentence_id)
-                        if word_ids_by_sentence is not None
-                        else None
-                    )
-                    if word_ids is None and entry.word_timings:
+                    if word_ids_by_sentence is not None:
+                        annotated_ids = word_ids_by_sentence.get(sentence_id)
+                        # Fall back to the real sentence container id when no word spans exist
+                        # (for example, an atomic-only <svg>/<math> or marker-only container).
+                        word_ids = annotated_ids if annotated_ids else [sentence_id]
+                    else:
                         derived = [w.fragment_id for w in entry.word_timings if w.fragment_id]
-                        if derived:
-                            word_ids = derived
-                    if not word_ids:
-                        word_ids = [
+                        word_ids = derived or [
                             f"{sentence_id}-w{idx + 1}"
                             for idx in range(max(1, len(entry.sentence.words)))
                         ]
