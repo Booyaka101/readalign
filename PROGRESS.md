@@ -1,6 +1,6 @@
 # readalign progress
 
-**Current state: v1.7 roadmap features integrated on `feat/v1.7-roadmap` (version still `1.6.0` pending PR review).**
+**Current state: 1.7.0 released on `main` (PR #14).**
 
 ## v1.7 roadmap integration (`feat/v1.7-roadmap`)
 
@@ -23,7 +23,7 @@
 - Wired all new CLI flags and subcommands in `cli.py`, synced `api.py` and `__init__.py`
   re-exports, added `mlx` and `multilingual` optional extras in `pyproject.toml`, and updated
   `README.md`.
-- Note: version bump to `1.7.0` and `CHANGELOG.md` update are deferred until after PR review.
+- Released as `1.7.0` with `CHANGELOG.md` updated and QA plus live browser proofing UI fixes verified.
 
 ## December 5 maintenance pass (1.3.3)
 

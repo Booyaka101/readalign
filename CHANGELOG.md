@@ -1,5 +1,40 @@
 # Changelog
 
+## 1.7.0 - 2026-12-22
+
+- New: multilingual sentence splitting and text normalization (`readalign.sentences`,
+  `readalign.textnorm`), with CJK terminators and closing quotes, Arabic and Devanagari danda
+  punctuation, common European abbreviations, CJK character/script tokenization, and optional
+  `readalign[multilingual]` (`num2words`) number expansion without forcing English expansion on
+  non-English books. Language plumbing now flows through `load_epub`, `align`, and `proof`.
+- New: Apple Silicon MLX Whisper backend behind the optional `readalign[mlx]` extra
+  (`--backend {auto,faster-whisper,mlx}`) and batched `faster-whisper` inference (`--batch-size`),
+  recorded in transcript cache keys and the JSON report (`asr_backend`, `batch_size`).
+- New: word-level sidecars for `--granularity word` (`align.json` per-word timings and karaoke
+  WebVTT cue timestamps), dark-mode-safe default highlight CSS with validated `--highlight-color`
+  and `--highlight-css` overrides, EPUB Accessibility 1.1 metadata (`--accessibility-metadata`),
+  the `--preset apple-books` preset, and `check --a11y --preset apple-books` auditing.
+- New: repeatable `--skip-doc` exclusions, fixed-layout (FXL) XHTML text extraction, `--chapters`
+  JSON chapter map pinning (validated up front before audio preparation or ASR), and
+  `readalign patch` to rebuild overlays and sidecars from an edited `align.json` without re-running
+  Whisper. Shared work-directory collision guards live in `readalign.fs.reserve_work_paths`.
+- New: interactive HTML proofing report (`build --proof-report`) and `readalign proof` narration
+  QA bundle emitting `proof.html`, `proof-report.json`, `pickups.md`, `pickups.csv`, and DAW
+  markers for Reaper, Audition, and Pro Tools (`--daw`, `--long-pause-seconds`).
+- New: public Python API (`BuildOptions`, `BuildResult`, `build_book`, `check_book`),
+  `readalign batch` (library, paired folders, CSV/JSON manifests, `--resume`), `readalign watch`,
+  `Dockerfile` / `docker-compose.yml`, and an optional Calibre plugin under
+  `contrib/calibre-plugin/`.
+- Fixed: `batch --library` now pairs flat directories containing multiple books by stem via shared
+  `pair_stem_files` instead of merging all audio files into the first book, and `batch --summary`
+  defaults to `<--out>/batch-summary.json` (including 0-job runs).
+- Fixed: local `proof.html` audio players point to real source audio via relative POSIX paths
+  (with `file:` fallback across drives), apply `source_offset` for split-track seeking, preload
+  metadata (`preload="metadata"`), and defer `currentTime` seeks until `loadedmetadata` fires (with
+  rapid-click cancellation) while blocking untrusted URI schemes.
+- Fixed: `patch_epub` now reserves explicit `--work-dir` paths via `fs.reserve_work_paths` to
+  prevent overwriting input audio, ebooks, or `align.json`.
+
 ## 1.6.0 - 2026-12-20
 
 - New: `--aligner qwen3` forced-alignment backend in `readalign.refine` supporting Apache-2.0
