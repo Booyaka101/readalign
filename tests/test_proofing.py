@@ -903,9 +903,16 @@ def test_proof_html_theme_toggle_triage_and_exports_syntax_valid(tmp_path):
     # Booyaka Instrument Warm Stone / Matte Carbon + Signal Terracotta tokens
     assert "#f6f5f0" in page and "#111110" in page
     assert "#c24d2c" in page and "#e06c47" in page
+    assert "accent-color: var(--accent)" in page
     assert "#0f172a" not in page.lower() and "#1e293b" not in page.lower()
     assert "booyaka:theme" in page
-    assert 'class="brand-mark"' in page
+    assert '<svg class="brand-mark"' in page
+    assert 'html[data-embed="1"]' in page
+    assert 'get("embed") === "1"' in page
+    assert 'addEventListener("message"' in page
+    assert "ev.origin !== window.location.origin" in page
+    assert 'class="sw-track"' in page
+    assert 'class="sw-thumb"' in page
     assert "Booyaka101 \u00b7 Local-first proofing workbench \u00b7 Press ? for shortcuts" in page
     assert 'data-action="toggle-theme"' in page
     assert 'data-theme="dark"' in page

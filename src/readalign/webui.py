@@ -794,6 +794,71 @@ def _artifact_entry(
     }
 
 
+def _detect_aesop_sample(sample_dir: str | None = None) -> dict[str, Any]:
+    """Detect whether the bundled ``examples/aesop`` sample exists on disk."""
+    candidates: list[Path] = []
+    if sample_dir is not None:
+        candidates.append(Path(sample_dir))
+    else:
+        candidates.append(Path.cwd() / "examples" / "aesop")
+        repo_root = Path(__file__).resolve().parents[2]
+        candidates.append(repo_root / "examples" / "aesop")
+
+    seen: set[str] = set()
+    for base in candidates:
+        try:
+            resolved = base.resolve()
+        except OSError:
+            continue
+        key = os.path.normcase(str(resolved))
+        if key in seen:
+            continue
+        seen.add(key)
+        if not resolved.is_dir():
+            continue
+        epub_path = resolved / "aesop-two-fables.epub"
+        if not epub_path.is_file():
+            epubs = sorted(
+                p for p in resolved.iterdir() if p.is_file() and p.suffix.lower() == ".epub"
+            )
+            epub_path = epubs[0] if epubs else None
+        audio_path = resolved / "aesop-section-37.mp3"
+        if not audio_path.is_file():
+            audios = sorted(
+                p
+                for p in resolved.iterdir()
+                if p.is_file() and p.suffix.lower() in AUDIO_EXTENSIONS
+            )
+            audio_path = audios[0] if audios else None
+        if epub_path and epub_path.is_file() and audio_path and audio_path.is_file():
+            return {
+                "available": True,
+                "label": "Aesop's Fables (sample)",
+                "epub": str(epub_path),
+                "audio": str(audio_path),
+            }
+    return {"available": False}
+
+
+def _short_accel_label(accel: dict[str, Any]) -> str:
+    device = str(accel.get("device") or "cpu").strip().lower()
+    if device == "cuda":
+        count = accel.get("cuda_devices")
+        if isinstance(count, int) and count > 0:
+            unit = "GPU" if count == 1 else "GPUs"
+            return f"CUDA \u00b7 {count} {unit}"
+        label_text = str(accel.get("label") or "")
+        match = re.search(r"(\d+)\s+device", label_text)
+        if match:
+            cnt = int(match.group(1))
+            unit = "GPU" if cnt == 1 else "GPUs"
+            return f"CUDA \u00b7 {cnt} {unit}"
+        return "CUDA \u00b7 GPU"
+    if device == "mlx":
+        return "MLX \u00b7 APPLE"
+    return "CPU"
+
+
 class StudioState:
     """Thread-safe workspace, upload registry, and serialized background job runner."""
 
@@ -805,6 +870,7 @@ class StudioState:
         doctor_fn: Callable[[], dict[str, Any]] = diagnose_environment,
         build_runner: Callable[..., Any] = build_book,
         proof_runner: Callable[..., Any] = proof_book,
+        sample_dir: str | None = None,
     ) -> None:
         self._owns_workspace = workspace_dir is None
         self.workspace_dir = os.path.realpath(
@@ -820,6 +886,7 @@ class StudioState:
         self.doctor_fn = doctor_fn
         self.build_runner = build_runner
         self.proof_runner = proof_runner
+        self.sample_dir = sample_dir
         self.session_token = secrets.token_urlsafe(24)
 
         self._lock = threading.Lock()
@@ -1006,6 +1073,14 @@ class StudioState:
 
         skip_doc = _parse_skip_docs(payload.get("skip_doc"))
 
+        aligner_raw = str(payload.get("aligner") or "").strip().lower()
+        if aligner_raw in {"", "none"}:
+            aligner: str | None = None
+        elif aligner_raw in {"mms", "qwen3"}:
+            aligner = aligner_raw
+        else:
+            raise InputError("aligner must be 'qwen3', 'mms', or empty.")
+
         job_id = secrets.token_hex(6)
         job_dir = os.path.join(self.jobs_root, job_id)
         out_override = str(payload.get("out_dir") or "").strip() if input_mode == "local" else ""
@@ -1036,6 +1111,7 @@ class StudioState:
                 "include_low_confidence": include_low_conf,
                 "skip_doc": skip_doc,
                 "batch_size": batch_size,
+                "aligner": aligner,
             },
         )
         with self._lock:
@@ -1112,6 +1188,7 @@ class StudioState:
             model=opts["model"],
             language=opts["language"],
             batch_size=opts["batch_size"],
+            aligner=opts.get("aligner"),
             granularity=opts["granularity"],
             accessibility_metadata=opts["accessibility_metadata"],
             preset=None if opts["preset"] == "standard" else opts["preset"],
@@ -1438,6 +1515,10 @@ class _StudioHandler(RangeFileMixin, BaseHTTPRequestHandler):
             self.send_json({"doctor": info, "text": format_doctor_report(info)})
             return
 
+        if req_path == "/api/sample":
+            self.send_json(_detect_aesop_sample(self.server.state.sample_dir))
+            return
+
         if req_path == "/api/uploads":
             session = (query.get("session") or [""])[0]
             try:
@@ -1587,6 +1668,7 @@ def create_studio_server(
     doctor_fn: Callable[[], dict[str, Any]] = diagnose_environment,
     build_runner: Callable[..., Any] = build_book,
     proof_runner: Callable[..., Any] = proof_book,
+    sample_dir: str | None = None,
 ) -> StudioServer:
     """Create a local-only Studio Web Workbench server with automatic free-port fallback."""
     _validate_loopback_host(host)
@@ -1598,6 +1680,7 @@ def create_studio_server(
         doctor_fn=doctor_fn,
         build_runner=build_runner,
         proof_runner=proof_runner,
+        sample_dir=sample_dir,
     )
     try:
         return _bind_with_fallback(
@@ -1643,11 +1726,27 @@ def serve_studio(
 # Booyaka Instrument Studio UI (Warm Stone / Matte Carbon + Signal Terracotta)
 # ---------------------------------------------------------------------------
 
+_BOOYAKA_EMBLEM_SVG = (
+    '<svg class="brand-mark" width="16" height="16" viewBox="0 0 16 16" fill="none" '
+    'aria-hidden="true">'
+    '<rect x="0.75" y="0.75" width="14.5" height="14.5" rx="2" stroke="currentColor" '
+    'stroke-width="1.25"/>'
+    '<rect x="3" y="3" width="5.5" height="5.5" rx="0.75" fill="var(--accent)"/>'
+    '<line x1="10.25" y1="3.5" x2="13" y2="3.5" stroke="currentColor" stroke-width="1.25" '
+    'stroke-linecap="square"/>'
+    '<line x1="10.25" y1="6.5" x2="13" y2="6.5" stroke="currentColor" stroke-width="1.25" '
+    'stroke-linecap="square"/>'
+    '<line x1="3" y1="11.5" x2="13" y2="11.5" stroke="currentColor" stroke-width="1.25" '
+    'stroke-linecap="square"/>'
+    "</svg>"
+)
+
 _STUDIO_CSS = """
 :root {
   --bg: #f6f5f0;
   --surface: #ffffff;
   --surface-subtle: #eeece5;
+  --surface-hover: #e7e4dc;
   --border: #dfddd4;
   --border-strong: #c8c5b9;
   --ink: #161614;
@@ -1670,20 +1769,23 @@ _STUDIO_CSS = """
   --steel: #2a5d8a;
   --steel-soft: #e6eff7;
   --steel-ink: #1c3f5e;
-  --pause: #5c5a54;
-  --pause-soft: #eeece5;
-  --pause-ink: #383632;
+  --switch-off: #d3d0c5;
+  --switch-thumb: #ffffff;
+  --dot-grid: rgba(22, 22, 20, 0.075);
+  --scrim: rgba(22, 22, 20, 0.34);
   --radius-sm: 4px;
   --radius: 6px;
   --font-ui: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
   --font-prose: ui-serif, Georgia, "Iowan Old Style", Cambria, serif;
   --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  accent-color: var(--accent);
 }
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
     --bg: #111110;
     --surface: #181816;
     --surface-subtle: #22221f;
+    --surface-hover: #2a2925;
     --border: #2c2b27;
     --border-strong: #3d3b35;
     --ink: #efede8;
@@ -1706,15 +1808,17 @@ _STUDIO_CSS = """
     --steel: #6aa6d8;
     --steel-soft: #182430;
     --steel-ink: #c3ddf4;
-    --pause: #9a968c;
-    --pause-soft: #22221f;
-    --pause-ink: #d5d2ca;
+    --switch-off: #35342f;
+    --switch-thumb: #efede8;
+    --dot-grid: rgba(239, 237, 232, 0.07);
+    --scrim: rgba(0, 0, 0, 0.56);
   }
 }
 html[data-theme="dark"] {
   --bg: #111110;
   --surface: #181816;
   --surface-subtle: #22221f;
+  --surface-hover: #2a2925;
   --border: #2c2b27;
   --border-strong: #3d3b35;
   --ink: #efede8;
@@ -1737,347 +1841,361 @@ html[data-theme="dark"] {
   --steel: #6aa6d8;
   --steel-soft: #182430;
   --steel-ink: #c3ddf4;
-  --pause: #9a968c;
-  --pause-soft: #22221f;
-  --pause-ink: #d5d2ca;
+  --switch-off: #35342f;
+  --switch-thumb: #efede8;
+  --dot-grid: rgba(239, 237, 232, 0.07);
+  --scrim: rgba(0, 0, 0, 0.56);
 }
 * { box-sizing: border-box; }
-html, body { margin: 0; padding: 0; }
+html, body { margin: 0; padding: 0; height: 100%; }
 body {
-  font: 14px/1.5 var(--font-ui);
+  font: 13.5px/1.45 var(--font-ui);
   background: var(--bg);
   color: var(--ink);
-  min-height: 100vh;
   -webkit-font-smoothing: antialiased;
+  overflow: hidden;
 }
 button, input, select, textarea { font: inherit; color: inherit; }
 .hidden { display: none !important; }
-.studio-header {
-  position: sticky;
-  top: 0;
-  z-index: 20;
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+/* Full-Viewport Flush Split-Pane Grid */
+.studio-shell {
+  display: grid;
+  grid-template-rows: 46px minmax(0, 1fr);
+  height: 100vh;
+  width: 100vw;
+  overflow: hidden;
+}
+.topbar {
+  height: 46px;
+  display: grid;
+  grid-template-columns: 1fr auto 1fr;
+  align-items: center;
+  padding: 0 14px;
   background: var(--surface);
   border-bottom: 1px solid var(--border);
+  z-index: 30;
 }
-.header-inner {
-  max-width: 980px;
-  margin: 0 auto;
-  padding: 11px 20px;
+.topbar-left {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  flex-wrap: wrap;
-}
-.brand {
-  display: flex;
-  align-items: center;
-  gap: 9px;
+  gap: 8px;
+  min-width: 0;
 }
 .brand-mark {
-  display: inline-block;
-  width: 6px;
-  height: 6px;
-  background: var(--accent);
+  display: block;
+  width: 16px;
+  height: 16px;
+  color: var(--ink);
   flex-shrink: 0;
 }
-.brand h1 {
-  margin: 0;
-  font-family: var(--font-ui);
-  font-size: 1.02rem;
+.brand-name {
+  font-size: 14.5px;
   font-weight: 650;
-  letter-spacing: -0.015em;
-  line-height: 1.2;
+  letter-spacing: -0.025em;
+  color: var(--ink);
+  line-height: 1;
+}
+.brand-sep {
+  color: var(--border-strong);
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+.brand-sub {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.1em;
+  color: var(--ink-3);
 }
 .brand-ver {
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
-  font-size: 0.72rem;
+  font-size: 10.5px;
   color: var(--ink-3);
-  padding: 1px 6px;
+  padding: 1px 5px;
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
   background: var(--surface-subtle);
 }
-.header-right {
+
+/* Flush Top-Bar Mode Tabs */
+.topbar-tabs {
   display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
+  align-items: stretch;
+  height: 46px;
+  gap: 2px;
 }
-.pill {
+.mode-tab {
+  position: relative;
+  border: 0;
+  background: transparent;
+  color: var(--ink-2);
+  padding: 0 16px;
+  height: 100%;
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  padding: 3px 8px;
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  cursor: pointer;
+  transition: color 0.12s ease, background 0.12s ease;
+}
+.mode-tab:hover {
+  color: var(--ink);
+  background: var(--surface-subtle);
+}
+.mode-tab.active {
+  color: var(--ink);
+  box-shadow: inset 0 -2px 0 var(--accent);
+}
+
+/* Top-Bar Telemetry & Theme Controls */
+.topbar-right {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+.telemetry-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0;
+  padding: 0;
+  height: 28px;
+  border: 1px solid var(--border);
   border-radius: var(--radius-sm);
+  background: var(--surface-subtle);
+  cursor: pointer;
+  overflow: hidden;
+  transition: border-color 0.12s ease, background 0.12s ease;
+}
+.telemetry-btn:hover {
+  border-color: var(--border-strong);
+  background: var(--surface-hover);
+}
+.telem-seg {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 0 9px;
+  height: 100%;
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
-  font-size: 0.73rem;
+  font-size: 11px;
   font-weight: 600;
-  border: 1px solid var(--border);
-  background: var(--surface-subtle);
+  letter-spacing: 0.03em;
   color: var(--ink-2);
+  white-space: nowrap;
 }
-.pill-ok {
-  background: var(--forest-soft);
-  color: var(--forest-ink);
-  border-color: var(--border);
+.telem-seg + .telem-seg {
+  border-left: 1px solid var(--border);
 }
-.pill-warn {
-  background: var(--ochre-soft);
-  color: var(--ochre-ink);
-  border-color: var(--border);
-}
-.pill-err {
-  background: var(--crimson-soft);
-  color: var(--crimson-ink);
-  border-color: var(--border);
-}
-.pill-info {
-  background: var(--steel-soft);
-  color: var(--steel-ink);
-  border-color: var(--border);
-}
-.pill-dot {
+.telem-dot {
   width: 6px;
   height: 6px;
   border-radius: 50%;
-  background: currentColor;
+  background: var(--ink-3);
   flex-shrink: 0;
 }
-.hdr-btn {
+.telem-ok .telem-dot { background: var(--forest); }
+.telem-ok { color: var(--forest-ink); }
+.telem-warn .telem-dot { background: var(--ochre); }
+.telem-warn { color: var(--ochre-ink); }
+.telem-err .telem-dot { background: var(--crimson); }
+.telem-err { color: var(--crimson-ink); }
+.icon-btn {
+  width: 28px;
+  height: 28px;
+  padding: 0;
   border: 1px solid var(--border);
-  background: var(--surface);
-  color: var(--ink);
   border-radius: var(--radius-sm);
-  padding: 4px 10px;
-  font-size: 0.78rem;
-  font-weight: 500;
+  background: var(--surface);
+  color: var(--ink-2);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   cursor: pointer;
+  transition: color 0.12s ease, border-color 0.12s ease, background 0.12s ease;
 }
-.hdr-btn:hover { background: var(--surface-subtle); border-color: var(--border-strong); }
-.main-wrap {
-  max-width: 980px;
-  margin: 0 auto;
-  padding: 18px 20px 44px;
+.icon-btn:hover {
+  color: var(--ink);
+  border-color: var(--border-strong);
+  background: var(--surface-subtle);
+}
+
+/* Split-Pane Workspace */
+.studio-body {
+  display: grid;
+  grid-template-columns: 390px minmax(0, 1fr);
+  min-height: 0;
+  height: 100%;
+  overflow: hidden;
+}
+
+/* Left Control Rail */
+.control-rail {
   display: flex;
   flex-direction: column;
-  gap: 14px;
-}
-.doctor-panel {
+  min-height: 0;
   background: var(--surface);
-  border: 1px solid var(--border);
-  border-left: 2px solid var(--steel);
-  border-radius: var(--radius);
+  border-right: 1px solid var(--border);
+}
+.rail-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+}
+.rail-sec {
   padding: 14px 16px;
-}
-.doctor-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  padding-bottom: 9px;
-  margin-bottom: 10px;
   border-bottom: 1px solid var(--border);
 }
-.doctor-head h2 {
-  margin: 0;
-  font-family: var(--font-mono);
-  font-size: 11px;
-  font-weight: 600;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
-  color: var(--ink-2);
-}
-.doctor-pre {
-  margin: 0;
-  padding: 10px 12px;
-  background: var(--surface-subtle);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  font-family: var(--font-mono);
-  font-variant-numeric: tabular-nums;
-  font-size: 0.78rem;
-  line-height: 1.5;
-  overflow-x: auto;
-  white-space: pre;
-}
-.mode-bar {
+.rail-sec:last-child { border-bottom: 0; }
+.sec-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
-  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 11px;
 }
-.seg-tabs {
-  display: inline-flex;
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  background: var(--surface-subtle);
-  padding: 2px;
-  gap: 2px;
-}
-.seg-tab {
-  border: 1px solid transparent;
-  background: transparent;
-  color: var(--ink-2);
-  padding: 5px 12px;
-  border-radius: var(--radius-sm);
-  font-size: 0.82rem;
-  font-weight: 600;
-  cursor: pointer;
-}
-.seg-tab:hover { color: var(--ink); }
-.seg-tab.active {
-  background: var(--surface);
-  color: var(--ink);
-  border-color: var(--border);
-}
-.mode-subtitle {
-  margin: 0;
-  font-size: 0.82rem;
-  color: var(--ink-2);
-}
-.card {
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  padding: 16px 18px;
-}
-.card-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  flex-wrap: wrap;
-  padding-bottom: 10px;
-  margin-bottom: 14px;
-  border-bottom: 1px solid var(--border);
-}
-.card-title {
+.sec-title {
   margin: 0;
   font-family: var(--font-mono);
-  font-size: 11px;
-  font-weight: 600;
-  letter-spacing: 0.08em;
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.09em;
   text-transform: uppercase;
-  color: var(--ink-2);
+  color: var(--ink-3);
 }
-.input-mode-toggle {
-  display: inline-flex;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  background: var(--surface-subtle);
-  padding: 2px;
-  gap: 2px;
-}
-.input-mode-btn {
-  border: 1px solid transparent;
-  background: transparent;
-  color: var(--ink-2);
-  padding: 3px 9px;
-  border-radius: var(--radius-sm);
-  font-size: 0.76rem;
-  font-weight: 600;
-  cursor: pointer;
-}
-.input-mode-btn.active {
-  background: var(--surface);
-  color: var(--ink);
-  border-color: var(--border);
-}
-.drop-grid {
+
+/* Tactile Segmented Controls */
+.seg-bar {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 12px;
+  grid-auto-flow: column;
+  grid-auto-columns: 1fr;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-subtle);
+  padding: 2px;
+  gap: 2px;
 }
-@media (max-width: 720px) {
-  .drop-grid { grid-template-columns: 1fr; }
+.seg-bar-compact {
+  display: inline-flex;
+  padding: 2px;
+}
+.seg-opt {
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ink-2);
+  padding: 5px 8px;
+  border-radius: 3px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  text-align: center;
+  transition: background 0.1s ease, color 0.1s ease, border-color 0.1s ease;
+}
+.seg-bar-compact .seg-opt {
+  padding: 2px 8px;
+  font-size: 11.5px;
+}
+.seg-opt:hover { color: var(--ink); }
+.seg-opt.active {
+  background: var(--surface);
+  color: var(--ink);
+  border-color: var(--border-strong);
+}
+
+/* Drop Zones */
+.drop-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
 }
 .drop-zone {
   border: 1px dashed var(--border-strong);
   border-radius: var(--radius);
   background: var(--bg);
-  padding: 16px;
+  padding: 11px 12px;
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  transition: border-color 0.12s ease, background 0.12s ease;
+  gap: 7px;
   cursor: pointer;
+  transition: border-color 0.12s ease, background 0.12s ease;
 }
 .drop-zone:hover, .drop-zone.drag-over {
   border-color: var(--accent);
   background: var(--accent-soft);
 }
-.drop-label {
-  font-weight: 650;
-  font-size: 0.88rem;
+.drop-zone.has-files {
+  border-style: solid;
+  border-color: var(--border-strong);
 }
-.drop-hint {
-  font-size: 0.79rem;
-  color: var(--ink-2);
-}
-.drop-actions {
+.drop-top {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 10px;
 }
-.btn-secondary {
-  border: 1px solid var(--border-strong);
-  background: var(--surface);
-  color: var(--ink);
+.drop-icon {
+  width: 30px;
+  height: 30px;
   border-radius: var(--radius-sm);
-  padding: 5px 11px;
-  font-size: 0.8rem;
-  font-weight: 600;
-  cursor: pointer;
-}
-.btn-secondary:hover { background: var(--surface-subtle); }
-.file-list {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  margin-top: 2px;
-}
-.file-chip {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 5px 9px;
-  border-radius: var(--radius-sm);
-  background: var(--surface);
   border: 1px solid var(--border);
-  font-size: 0.79rem;
-}
-.file-name {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-weight: 500;
-}
-.file-meta {
+  background: var(--surface);
+  color: var(--ink-2);
   display: inline-flex;
   align-items: center;
-  gap: 8px;
+  justify-content: center;
   flex-shrink: 0;
-  color: var(--ink-3);
+}
+.drop-zone:hover .drop-icon, .drop-zone.drag-over .drop-icon {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.drop-copy {
+  min-width: 0;
+  flex: 1;
+}
+.drop-title-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.drop-tag {
   font-family: var(--font-mono);
-  font-variant-numeric: tabular-nums;
-  font-size: 0.73rem;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  color: var(--accent-ink);
+  background: var(--accent-soft);
+  padding: 1px 5px;
+  border-radius: 3px;
 }
-.chip-remove {
-  border: 0;
-  background: transparent;
+.drop-label {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink);
+}
+.drop-hint {
+  font-size: 11.5px;
   color: var(--ink-3);
-  cursor: pointer;
-  padding: 0 4px;
-  font-size: 0.85rem;
+  margin-top: 1px;
 }
-.chip-remove:hover { color: var(--crimson); }
 .progress-track {
-  height: 4px;
+  height: 3px;
   border-radius: 2px;
   background: var(--border);
   overflow: hidden;
@@ -2088,257 +2206,681 @@ button, input, select, textarea { font: inherit; color: inherit; }
   background: var(--accent);
   transition: width 0.12s linear;
 }
-.local-grid {
-  display: grid;
-  grid-template-columns: 1fr;
-  gap: 12px;
+.file-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.file-list:empty { display: none; }
+.file-chip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 8px;
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  font-size: 12px;
+}
+.file-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+}
+.file-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  color: var(--ink-3);
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 11px;
+}
+.chip-remove {
+  border: 0;
+  background: transparent;
+  color: var(--ink-3);
+  cursor: pointer;
+  padding: 0 3px;
+  font-size: 14px;
+  line-height: 1;
+}
+.chip-remove:hover { color: var(--crimson); }
+
+/* Form Fields, Custom Select, Custom Tactile Switch */
+.field-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
 }
 .field {
   display: flex;
   flex-direction: column;
   gap: 5px;
 }
-.field label {
+.field-label {
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: 10.5px;
   font-weight: 600;
-  letter-spacing: 0.05em;
+  letter-spacing: 0.06em;
   text-transform: uppercase;
   color: var(--ink-2);
 }
-.text-input, .select-input {
+.field-hint {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 11px;
+  color: var(--ink-3);
+}
+.text-input {
   width: 100%;
   border: 1px solid var(--border-strong);
   background: var(--bg);
   color: var(--ink);
   border-radius: var(--radius-sm);
-  padding: 7px 10px;
-  font-size: 0.84rem;
+  padding: 6px 9px;
+  font-size: 12.5px;
 }
-.text-input:focus, .select-input:focus {
+.text-input-mono {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+}
+.text-input:focus, .custom-select:focus {
   outline: 2px solid var(--accent);
   outline-offset: -1px;
 }
-.field-help {
-  font-size: 0.76rem;
-  color: var(--ink-3);
-}
-.preset-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 14px;
-}
-@media (max-width: 720px) {
-  .preset-grid { grid-template-columns: 1fr; }
-}
-.choice-row {
-  display: flex;
-  gap: 6px;
-  flex-wrap: wrap;
-}
-.choice-btn {
-  border: 1px solid var(--border-strong);
-  background: var(--bg);
-  color: var(--ink-2);
-  border-radius: var(--radius-sm);
-  padding: 6px 12px;
-  font-size: 0.8rem;
-  font-weight: 600;
-  cursor: pointer;
-}
-.choice-btn:hover { border-color: var(--ink-3); color: var(--ink); }
-.choice-btn.active {
-  background: var(--accent);
-  border-color: var(--accent);
-  color: var(--on-accent);
-}
-.check-row {
+.input-unit-wrap {
+  position: relative;
   display: flex;
   align-items: center;
-  gap: 8px;
-  font-size: 0.83rem;
-  cursor: pointer;
-  user-select: none;
-  margin-top: 12px;
-  text-transform: none;
-  letter-spacing: normal;
-  font-family: var(--font-ui);
 }
-.check-row-tight { margin-top: 4px; }
-details.advanced {
-  margin-top: 14px;
-  border-top: 1px solid var(--border);
-  padding-top: 12px;
+.input-unit-wrap .text-input {
+  padding-right: 28px;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
 }
-details.advanced summary {
-  cursor: pointer;
+.input-unit {
+  position: absolute;
+  right: 9px;
   font-family: var(--font-mono);
   font-size: 11px;
-  font-weight: 600;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
+  color: var(--ink-3);
+  pointer-events: none;
+}
+.select-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+.custom-select {
+  width: 100%;
+  appearance: none;
+  -webkit-appearance: none;
+  border: 1px solid var(--border-strong);
+  background: var(--bg);
+  color: var(--ink);
+  border-radius: var(--radius-sm);
+  padding: 6px 28px 6px 9px;
+  font-size: 12.5px;
+  cursor: pointer;
+}
+.select-chevron {
+  position: absolute;
+  right: 9px;
+  width: 12px;
+  height: 12px;
+  color: var(--ink-3);
+  pointer-events: none;
+}
+.ghost-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  border: 1px dashed var(--border-strong);
+  background: transparent;
   color: var(--ink-2);
-  user-select: none;
+  border-radius: var(--radius-sm);
+  padding: 6px 10px;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: border-color 0.12s ease, color 0.12s ease, background 0.12s ease;
 }
-.adv-grid {
-  margin-top: 12px;
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 12px;
+.ghost-btn:hover {
+  border-style: solid;
+  border-color: var(--accent);
+  color: var(--accent-ink);
+  background: var(--accent-soft);
 }
-@media (max-width: 720px) {
-  .adv-grid { grid-template-columns: 1fr; }
-}
-.action-row {
-  margin-top: 16px;
-  padding-top: 14px;
-  border-top: 1px solid var(--border);
+
+/* Custom-Drawn Tactile Switch (Zero OS Blue) */
+.switch-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
-  flex-wrap: wrap;
-}
-.btn-primary {
-  border: 1px solid var(--accent);
-  background: var(--accent);
-  color: var(--on-accent);
-  border-radius: var(--radius);
-  padding: 8px 16px;
-  font-size: 0.86rem;
-  font-weight: 650;
+  gap: 10px;
+  padding: 6px 0 2px;
   cursor: pointer;
-  text-decoration: none;
+  user-select: none;
+}
+.switch-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+.switch-title {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--ink);
+}
+.switch-sub {
+  font-size: 11px;
+  color: var(--ink-3);
+}
+.sw-control {
+  position: relative;
   display: inline-flex;
   align-items: center;
+  flex-shrink: 0;
+}
+.sw-input {
+  position: absolute;
+  opacity: 0;
+  width: 34px;
+  height: 18px;
+  margin: 0;
+  cursor: pointer;
+}
+.sw-track {
+  width: 34px;
+  height: 18px;
+  border-radius: 999px;
+  background: var(--switch-off);
+  border: 1px solid var(--border-strong);
+  position: relative;
+  transition: background 0.14s ease, border-color 0.14s ease;
+}
+.sw-thumb {
+  position: absolute;
+  top: 1px;
+  left: 1px;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: var(--switch-thumb);
+  transition: transform 0.14s cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+.sw-input:checked + .sw-track {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+.sw-input:checked + .sw-track .sw-thumb {
+  transform: translateX(16px);
+}
+.sw-input:focus-visible + .sw-track {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* Advanced Collapsible Drawer */
+details.adv-drawer summary {
+  list-style: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  cursor: pointer;
+  user-select: none;
+}
+details.adv-drawer summary::-webkit-details-marker { display: none; }
+.adv-chevron {
+  width: 13px;
+  height: 13px;
+  color: var(--ink-3);
+  transition: transform 0.14s ease;
+}
+details.adv-drawer[open] .adv-chevron {
+  transform: rotate(180deg);
+}
+.adv-body {
+  margin-top: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.adv-pair {
+  display: grid;
+  grid-template-columns: 1fr 96px;
+  gap: 9px;
+}
+
+/* Sticky Rail Footer */
+.rail-footer {
+  border-top: 1px solid var(--border);
+  padding: 12px 16px 13px;
+  background: var(--surface);
+  display: flex;
+  flex-direction: column;
   gap: 8px;
 }
-.btn-primary:hover:not(:disabled) {
-  background: var(--accent-hover);
-  border-color: var(--accent-hover);
-}
-.btn-primary:disabled {
-  opacity: 0.45;
-  cursor: not-allowed;
-}
 .inline-alert {
-  padding: 8px 12px;
+  padding: 7px 10px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--border);
-  border-left: 2px solid var(--accent);
-  background: var(--accent-soft);
-  color: var(--accent-ink);
-  font-size: 0.81rem;
-  margin-top: 10px;
-}
-.alert-err {
+  border-left: 2px solid var(--crimson);
   background: var(--crimson-soft);
   color: var(--crimson-ink);
-  border-color: var(--border);
-  border-left: 2px solid var(--crimson);
+  font-size: 12px;
 }
 .alert-warn {
-  background: var(--ochre-soft);
-  color: var(--ochre-ink);
-  border-color: var(--border);
-  border-left: 2px solid var(--ochre);
-}
-.status-callout {
-  padding: 7px 11px;
-  border: 1px solid var(--border);
-  border-left: 2px solid var(--accent);
-  border-radius: var(--radius-sm);
-  background: var(--surface-subtle);
-  font-size: 0.8rem;
-  color: var(--ink-2);
-  margin-bottom: 10px;
-}
-.status-callout.callout-ok {
-  border-left-color: var(--forest);
-  background: var(--forest-soft);
-  color: var(--forest-ink);
-}
-.status-callout.callout-warn {
   border-left-color: var(--ochre);
   background: var(--ochre-soft);
   color: var(--ochre-ink);
 }
-.status-callout.callout-err {
-  border-left-color: var(--crimson);
-  background: var(--crimson-soft);
-  color: var(--crimson-ink);
+.cta-btn {
+  width: 100%;
+  border: 1px solid var(--accent);
+  background: var(--accent);
+  color: var(--on-accent);
+  border-radius: var(--radius-sm);
+  padding: 9px 13px;
+  font-size: 13.5px;
+  font-weight: 650;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  transition: background 0.12s ease, border-color 0.12s ease, opacity 0.12s ease;
 }
-.job-head {
+.cta-btn:hover:not(:disabled) {
+  background: var(--accent-hover);
+  border-color: var(--accent-hover);
+}
+.cta-btn:disabled {
+  opacity: 0.44;
+  cursor: not-allowed;
+}
+.cta-kbd {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 1px 5px;
+  border-radius: 3px;
+  border: 1px solid rgba(255, 255, 255, 0.35);
+  background: rgba(0, 0, 0, 0.12);
+  color: inherit;
+  opacity: 0.9;
+}
+.rail-caption {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--ink-3);
+}
+.rail-status-hint {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Right Studio Stage */
+.studio-stage {
+  position: relative;
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+  overflow: hidden;
+}
+.stage-view {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+/* Idle Stage (Architectural Micro-Dot Grid) */
+.stage-dots {
+  background-color: var(--bg);
+  background-image: radial-gradient(circle, var(--dot-grid) 1px, transparent 1px);
+  background-size: 24px 24px;
+  overflow-y: auto;
+  justify-content: center;
+  align-items: center;
+  padding: 36px 32px;
+}
+.idle-wrap {
+  width: 100%;
+  max-width: 740px;
+  display: flex;
+  flex-direction: column;
+  gap: 26px;
+}
+.idle-eyebrow {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--accent);
+}
+.idle-hero h2 {
+  margin: 7px 0 9px;
+  font-size: clamp(1.55rem, 2.3vw, 2.05rem);
+  font-weight: 650;
+  letter-spacing: -0.03em;
+  line-height: 1.15;
+  color: var(--ink);
+  max-width: 24ch;
+}
+.idle-hero p {
+  margin: 0;
+  font-size: 14px;
+  color: var(--ink-2);
+  max-width: 56ch;
+}
+.pipe-strip {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  overflow: hidden;
+}
+.pipe-node {
+  padding: 13px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  position: relative;
+}
+.pipe-node + .pipe-node {
+  border-left: 1px solid var(--border);
+}
+.pipe-num {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  color: var(--accent);
+}
+.pipe-name {
+  font-size: 13px;
+  font-weight: 650;
+  color: var(--ink);
+}
+.pipe-desc {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--ink-3);
+}
+.spec-table {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  border-top: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+}
+.spec-cell {
+  padding: 13px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.spec-cell:first-child { padding-left: 0; }
+.spec-cell + .spec-cell {
+  border-left: 1px solid var(--border);
+}
+.spec-k {
+  font-size: 12.5px;
+  font-weight: 650;
+  color: var(--ink);
+}
+.spec-v {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--ink-3);
+}
+
+/* Running Stage (4-Stage Live Pipeline + Collapsible Console) */
+.stage-running {
+  padding: 28px 32px;
+  overflow-y: auto;
+  align-items: center;
+}
+.run-wrap {
+  width: 100%;
+  max-width: 760px;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+.run-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--border);
+}
+.run-title-row {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
+.pulse-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--accent);
+  animation: booyaka-pulse 1.2s ease-in-out infinite;
+}
+@keyframes booyaka-pulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.35; transform: scale(0.82); }
+}
+.run-title {
+  margin: 0;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-weight: 700;
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+  color: var(--ink);
+}
+.run-elapsed {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-2);
+}
+.live-pipeline {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  overflow: hidden;
+}
+.live-step {
+  display: grid;
+  grid-template-columns: 28px 136px minmax(0, 1fr);
+  align-items: center;
+  gap: 10px;
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--border);
+  transition: background 0.14s ease;
+}
+.live-step:last-child { border-bottom: 0; }
+.live-step[data-state="active"] {
+  background: var(--accent-soft);
+}
+.live-step[data-state="pending"] {
+  opacity: 0.55;
+}
+.step-ind {
+  width: 20px;
+  height: 20px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.step-ring {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  border: 1.5px solid var(--border-strong);
+}
+.step-check {
+  color: var(--forest);
+  width: 15px;
+  height: 15px;
+}
+.step-label {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+}
+.step-idx {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 700;
+  color: var(--ink-3);
+}
+.live-step[data-state="active"] .step-idx { color: var(--accent); }
+.live-step[data-state="done"] .step-idx { color: var(--forest); }
+.step-name {
+  font-size: 13px;
+  font-weight: 650;
+  color: var(--ink);
+}
+.step-snippet {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 11.5px;
+  color: var(--ink-2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: right;
+}
+.console-drawer {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  overflow: hidden;
+}
+.console-drawer summary {
+  list-style: none;
+  padding: 8px 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--ink-2);
+  cursor: pointer;
+  user-select: none;
+  background: var(--surface-subtle);
+}
+.console-drawer summary::-webkit-details-marker { display: none; }
+.log-box {
+  margin: 0;
+  padding: 10px 12px;
+  background: var(--surface);
+  border-top: 1px solid var(--border);
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 11.5px;
+  line-height: 1.5;
+  max-height: 220px;
+  overflow-y: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: var(--ink-2);
+}
+
+/* Completed Stage (Compact Result Bar + Embedded Workbench Iframe) */
+.result-bar {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
   flex-wrap: wrap;
-  padding-bottom: 10px;
-  margin-bottom: 12px;
+  padding: 7px 14px;
+  background: var(--surface);
   border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
 }
-.job-head-left {
+.result-left {
   display: flex;
   align-items: center;
   gap: 10px;
+  flex-wrap: wrap;
+  min-width: 0;
 }
-.job-meta {
-  font-family: var(--font-mono);
-  font-variant-numeric: tabular-nums;
-  font-size: 0.76rem;
-  color: var(--ink-3);
-}
-.log-box {
-  margin: 0;
-  padding: 11px 12px;
-  background: var(--surface-subtle);
-  border: 1px solid var(--border);
+.status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
   border-radius: var(--radius-sm);
   font-family: var(--font-mono);
-  font-variant-numeric: tabular-nums;
-  font-size: 0.77rem;
-  line-height: 1.5;
-  max-height: 240px;
-  overflow-y: auto;
-  white-space: pre-wrap;
-  word-break: break-word;
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  border: 1px solid var(--border);
 }
-.metric-bar {
-  display: flex;
+.status-ok { background: var(--forest-soft); color: var(--forest-ink); }
+.status-warn { background: var(--ochre-soft); color: var(--ochre-ink); }
+.status-err { background: var(--crimson-soft); color: var(--crimson-ink); }
+.pill-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+  flex-shrink: 0;
+}
+.metric-ledger {
+  display: inline-flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 6px 0;
-  padding: 9px 12px;
-  background: var(--surface-subtle);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  margin: 12px 0 14px;
+  gap: 4px 0;
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
-  font-size: 0.8rem;
+  font-size: 11.5px;
 }
 .metric-seg {
   display: inline-flex;
   align-items: baseline;
-  gap: 6px;
-  padding-right: 14px;
+  gap: 4px;
+  padding-right: 10px;
   white-space: nowrap;
 }
 .metric-seg + .metric-seg {
-  padding-left: 14px;
-  border-left: 1px solid var(--border-strong);
+  padding-left: 10px;
+  border-left: 1px solid var(--border);
 }
+.metric-v { font-weight: 700; color: var(--ink); }
 .metric-k {
-  font-size: 10.5px;
-  letter-spacing: 0.08em;
+  font-size: 10px;
+  letter-spacing: 0.07em;
   text-transform: uppercase;
   color: var(--ink-3);
   font-weight: 600;
-}
-.metric-v {
-  font-weight: 650;
-  color: var(--ink);
 }
 .metric-ok { color: var(--forest); }
 .metric-warn { color: var(--crimson); }
@@ -2346,43 +2888,293 @@ details.advanced summary {
 .result-actions {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   flex-wrap: wrap;
 }
-.dl-link {
+.bar-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border-radius: var(--radius-sm);
   border: 1px solid var(--border-strong);
   background: var(--surface);
   color: var(--ink);
-  border-radius: var(--radius-sm);
-  padding: 7px 12px;
-  font-size: 0.8rem;
+  font-size: 12px;
   font-weight: 600;
   text-decoration: none;
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
+  cursor: pointer;
+  white-space: nowrap;
 }
-.dl-link:hover { background: var(--surface-subtle); border-color: var(--accent); }
-.dl-size {
+.bar-btn:hover { background: var(--surface-subtle); border-color: var(--ink-3); }
+.bar-btn-primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--on-accent);
+}
+.bar-btn-primary:hover {
+  background: var(--accent-hover);
+  border-color: var(--accent-hover);
+}
+.bar-btn-size {
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
-  font-size: 0.72rem;
-  color: var(--ink-3);
+  font-size: 10.5px;
+  opacity: 0.8;
 }
-.studio-footer {
-  max-width: 980px;
-  margin: 0 auto;
-  padding: 12px 20px 28px;
-  border-top: 1px solid var(--border);
+.completed-warning {
+  padding: 7px 14px;
+  border-bottom: 1px solid var(--border);
+  border-left: 2px solid var(--ochre);
+  background: var(--ochre-soft);
+  color: var(--ochre-ink);
+  font-size: 12px;
+  flex-shrink: 0;
+}
+.completed-log-drawer {
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+  flex-shrink: 0;
+}
+.completed-log-drawer .log-box {
+  border-top: 0;
+  max-height: 190px;
+}
+.workbench-frame {
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  border: 0;
+  background: var(--bg);
+}
+
+/* No-Proof Artifact Summary Card */
+.artifact-card {
+  width: 100%;
+  max-width: 620px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  overflow: hidden;
+}
+.artifact-card-head {
+  padding: 13px 16px;
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.artifact-card-head h3 {
+  margin: 0;
   font-family: var(--font-mono);
   font-size: 11px;
-  letter-spacing: 0.04em;
-  color: var(--ink-3);
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--ink-2);
+}
+.artifact-list {
   display: flex;
-  justify-content: space-between;
+  flex-direction: column;
+}
+.artifact-row {
+  display: flex;
   align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 11px 16px;
+  border-bottom: 1px solid var(--border);
+  text-decoration: none;
+  color: var(--ink);
+}
+.artifact-row:last-child { border-bottom: 0; }
+.artifact-row:hover { background: var(--surface-subtle); }
+.artifact-row-name { font-weight: 600; font-size: 13px; }
+.artifact-row-file {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--ink-3);
+}
+.artifact-tip {
+  padding: 11px 16px;
+  background: var(--surface-subtle);
+  border-top: 1px solid var(--border);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--ink-2);
+}
+
+/* Failed Stage */
+.stage-failed {
+  padding: 32px;
+  overflow-y: auto;
+  align-items: center;
+}
+.failed-wrap {
+  width: 100%;
+  max-width: 720px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.failed-banner {
+  padding: 14px 16px;
+  border: 1px solid var(--border);
+  border-left: 2px solid var(--crimson);
+  border-radius: var(--radius);
+  background: var(--crimson-soft);
+  color: var(--crimson-ink);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.failed-title {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+}
+.failed-msg {
+  font-size: 13.5px;
+  font-weight: 600;
+}
+
+/* Slide-Over Environment Drawer */
+.drawer-scrim {
+  position: fixed;
+  inset: 0;
+  background: var(--scrim);
+  z-index: 60;
+}
+.env-drawer {
+  position: fixed;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: min(460px, 100vw);
+  background: var(--surface);
+  border-left: 1px solid var(--border-strong);
+  z-index: 70;
+  display: flex;
+  flex-direction: column;
+  transform: translateX(100%);
+  transition: transform 0.18s cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+.env-drawer.open { transform: translateX(0); }
+.drawer-head {
+  height: 46px;
+  padding: 0 14px;
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
   gap: 10px;
-  flex-wrap: wrap;
+}
+.drawer-head h2 {
+  margin: 0;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+  color: var(--ink-2);
+}
+.drawer-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.drawer-summary {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-subtle);
+}
+.drawer-stat {
+  padding: 10px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.drawer-stat + .drawer-stat { border-left: 1px solid var(--border); }
+.drawer-stat-k {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--ink-3);
+}
+.drawer-stat-v {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink);
+}
+.drawer-body {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 14px;
+}
+.doctor-pre {
+  margin: 0;
+  padding: 12px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 11.5px;
+  line-height: 1.55;
+  overflow-x: auto;
+  white-space: pre;
+}
+
+/* Responsive Vertical Stack (< 960px) */
+@media (max-width: 960px) {
+  body { overflow: auto; }
+  .studio-shell {
+    height: auto;
+    min-height: 100vh;
+    width: 100%;
+    overflow: visible;
+    grid-template-rows: auto auto;
+  }
+  .topbar {
+    height: auto;
+    grid-template-columns: 1fr auto;
+    row-gap: 0;
+    padding: 8px 12px 0;
+  }
+  .topbar-tabs {
+    grid-column: 1 / -1;
+    order: 3;
+    height: 40px;
+    margin-top: 6px;
+    border-top: 1px solid var(--border);
+  }
+  .studio-body {
+    grid-template-columns: 1fr;
+    height: auto;
+    overflow: visible;
+  }
+  .control-rail {
+    border-right: 0;
+    border-bottom: 1px solid var(--border);
+  }
+  .rail-scroll { overflow: visible; }
+  .studio-stage {
+    min-height: 560px;
+    overflow: visible;
+  }
+  .workbench-frame { min-height: 75vh; }
+  .pipe-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .pipe-node:nth-child(3) { border-left: 0; border-top: 1px solid var(--border); }
+  .pipe-node:nth-child(4) { border-top: 1px solid var(--border); }
+  .spec-table { grid-template-columns: 1fr; }
+  .spec-cell { padding-left: 0; }
+  .spec-cell + .spec-cell { border-left: 0; border-top: 1px solid var(--border); }
 }
 """
 
@@ -2395,8 +3187,18 @@ _STUDIO_JS = r"""
   var TOKEN = CONFIG.token || "";
   var MAX_UPLOAD_BYTES = Number(CONFIG.maxUploadBytes || 0);
 
-  // Theme handling (shared key with proof.html so themes stay in sync on localhost)
+  var MODEL_HINTS = {
+    "large-v3-turbo": "large-v3-turbo \u00b7 best accuracy",
+    "small": "small \u00b7 balanced speed and accuracy",
+    "tiny.en": "tiny.en \u00b7 fastest English preview"
+  };
+
+  // Theme handling (shared booyaka:theme key + live iframe postMessage sync)
   var themeBtn = document.getElementById("theme-toggle");
+  var iconSun = document.getElementById("icon-sun");
+  var iconMoon = document.getElementById("icon-moon");
+  var workbenchFrame = document.getElementById("workbench-frame");
+
   function readStorage(key) {
     try { return window.localStorage.getItem(key); } catch (e) { return null; }
   }
@@ -2409,25 +3211,44 @@ _STUDIO_JS = r"""
     var dark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
     return dark ? "dark" : "light";
   }
-  function syncThemeLabel() {
-    if (!themeBtn) { return; }
-    themeBtn.textContent = currentTheme() === "dark" ? "Light" : "Dark";
+  function syncIframeTheme(theme) {
+    if (!workbenchFrame || !workbenchFrame.contentWindow) { return; }
+    try {
+      workbenchFrame.contentWindow.postMessage(
+        { type: "booyaka:theme", theme: theme },
+        window.location.origin
+      );
+    } catch (e) {}
+  }
+  function syncThemeUI() {
+    var isDark = currentTheme() === "dark";
+    if (iconSun) { iconSun.classList.toggle("hidden", !isDark); }
+    if (iconMoon) { iconMoon.classList.toggle("hidden", isDark); }
+    if (themeBtn) {
+      themeBtn.title = isDark ? "Switch to Warm Stone (light)" : "Switch to Matte Carbon (dark)";
+    }
   }
   var savedTheme = readStorage("booyaka:theme") || readStorage("readalign:theme");
   if (savedTheme === "dark" || savedTheme === "light") {
     document.documentElement.dataset.theme = savedTheme;
   }
-  syncThemeLabel();
+  syncThemeUI();
   if (themeBtn) {
     themeBtn.addEventListener("click", function () {
       var next = currentTheme() === "dark" ? "light" : "dark";
       document.documentElement.dataset.theme = next;
       writeStorage("booyaka:theme", next);
-      syncThemeLabel();
+      syncThemeUI();
+      syncIframeTheme(next);
+    });
+  }
+  if (workbenchFrame) {
+    workbenchFrame.addEventListener("load", function () {
+      syncIframeTheme(currentTheme());
     });
   }
 
-  // Session id for uploaded files
+  // Session & state
   function makeSessionId() {
     var chars = "abcdefghijklmnopqrstuvwxyz0123456789";
     var out = "s";
@@ -2440,12 +3261,17 @@ _STUDIO_JS = r"""
   var state = {
     mode: "build",
     inputMode: "upload",
+    model: "large-v3-turbo",
     granularity: "sentence",
+    preset: "standard",
+    daw: "reaper",
     uploads: { epub: null, audio: [] },
     uploading: false,
     activeJobId: null,
     logOffset: 0,
-    pollTimer: null
+    allLogs: [],
+    pollTimer: null,
+    sampleData: null
   };
 
   function formatBytes(bytes) {
@@ -2473,16 +3299,28 @@ _STUDIO_JS = r"""
     el.classList.remove("hidden");
   }
 
-  // Doctor panel toggle
+  // Slide-over Environment Drawer
   var doctorToggle = document.getElementById("doctor-toggle");
   var doctorPanel = document.getElementById("doctor-panel");
+  var envScrim = document.getElementById("env-scrim");
+  var doctorClose = document.getElementById("doctor-close");
   var doctorPre = document.getElementById("doctor-pre");
   var doctorRefresh = document.getElementById("doctor-refresh");
-  if (doctorToggle && doctorPanel) {
+
+  function setDrawerOpen(open) {
+    if (!doctorPanel) { return; }
+    doctorPanel.classList.toggle("open", open);
+    doctorPanel.setAttribute("aria-hidden", open ? "false" : "true");
+    if (envScrim) { envScrim.classList.toggle("hidden", !open); }
+  }
+  if (doctorToggle) {
     doctorToggle.addEventListener("click", function () {
-      doctorPanel.classList.toggle("hidden");
+      var isOpen = doctorPanel && doctorPanel.classList.contains("open");
+      setDrawerOpen(!isOpen);
     });
   }
+  if (doctorClose) { doctorClose.addEventListener("click", function () { setDrawerOpen(false); }); }
+  if (envScrim) { envScrim.addEventListener("click", function () { setDrawerOpen(false); }); }
   if (doctorRefresh && doctorPre) {
     doctorRefresh.addEventListener("click", function () {
       fetch("/api/doctor")
@@ -2494,12 +3332,17 @@ _STUDIO_JS = r"""
     });
   }
 
-  // Mode switcher (Build vs Proof)
+  // Mode tabs (Build vs Proof)
   var modeButtons = Array.prototype.slice.call(document.querySelectorAll("[data-mode]"));
   var buildOnlyEls = Array.prototype.slice.call(document.querySelectorAll(".build-only"));
   var proofOnlyEls = Array.prototype.slice.call(document.querySelectorAll(".proof-only"));
-  var modeSubtitle = document.getElementById("mode-subtitle");
   var runBtn = document.getElementById("run-btn");
+  var runBtnLabel = document.getElementById("run-btn-label");
+  var idleHeadline = document.getElementById("idle-headline");
+  var idleSubcopy = document.getElementById("idle-subcopy");
+  var idleStep4Name = document.getElementById("idle-step4-name");
+  var idleStep4Desc = document.getElementById("idle-step4-desc");
+  var liveStep4Name = document.getElementById("live-step4-name");
 
   function setMode(mode) {
     state.mode = mode;
@@ -2510,26 +3353,39 @@ _STUDIO_JS = r"""
     });
     buildOnlyEls.forEach(function (el) { el.classList.toggle("hidden", mode !== "build"); });
     proofOnlyEls.forEach(function (el) { el.classList.toggle("hidden", mode !== "proof"); });
-    if (modeSubtitle) {
-      modeSubtitle.textContent = mode === "build"
-        ? "Align your ebook and audiobook into a single EPUB 3 with Media Overlays."
-        : "Compare narration against your ebook and export pickup sheets and DAW markers.";
+    if (runBtnLabel) {
+      runBtnLabel.textContent = mode === "build" ? "Build Read-Along EPUB" : "Proof Audiobook";
     }
-    if (runBtn) {
-      runBtn.textContent = mode === "build" ? "Build Read-Along EPUB" : "Proof Audiobook";
+    if (idleHeadline) {
+      idleHeadline.textContent = mode === "build"
+        ? "Turn any audiobook and ebook into a Read-Along EPUB 3."
+        : "Catch narrator misreads, omissions, and pauses locally.";
     }
+    if (idleSubcopy) {
+      idleSubcopy.textContent = mode === "build"
+        ? "Drop a DRM-free EPUB and matching narration on the left. Whisper alignment, " +
+          "SMIL packaging, and interactive proofing run directly on your machine."
+        : "Compare studio narration against the manuscript and export timestamped pickup " +
+          "sheets and DAW markers for REAPER, Audition, or Pro Tools.";
+    }
+    if (idleStep4Name) { idleStep4Name.textContent = mode === "build" ? "Package" : "Export"; }
+    if (idleStep4Desc) {
+      idleStep4Desc.textContent = mode === "build" ? "SMIL + Proof" : "Pickups + DAW";
+    }
+    if (liveStep4Name) { liveStep4Name.textContent = mode === "build" ? "Package" : "Export"; }
     updateRunReady();
   }
   modeButtons.forEach(function (btn) {
     btn.addEventListener("click", function () { setMode(btn.dataset.mode || "build"); });
   });
 
-  // Input mode switcher (Upload vs Local Paths)
+  // Input mode switch (Drop files vs Local paths)
   var inputModeBtns = Array.prototype.slice.call(document.querySelectorAll("[data-input-mode]"));
   var uploadWrap = document.getElementById("input-upload-wrap");
   var localWrap = document.getElementById("input-local-wrap");
   var localEpubInput = document.getElementById("local-epub");
   var localAudioInput = document.getElementById("local-audio");
+  var sampleBtn = document.getElementById("load-sample-btn");
 
   function setInputMode(mode) {
     state.inputMode = mode;
@@ -2547,15 +3403,55 @@ _STUDIO_JS = r"""
   if (localEpubInput) { localEpubInput.addEventListener("input", updateRunReady); }
   if (localAudioInput) { localAudioInput.addEventListener("input", updateRunReady); }
 
-  // Granularity segmented buttons
-  var granBtns = Array.prototype.slice.call(document.querySelectorAll("[data-granularity]"));
-  granBtns.forEach(function (btn) {
-    btn.addEventListener("click", function () {
-      state.granularity = btn.dataset.granularity || "sentence";
-      granBtns.forEach(function (other) {
-        other.classList.toggle("active", other.dataset.granularity === state.granularity);
+  // Detect optional Aesop sample on disk via GET /api/sample
+  fetch("/api/sample")
+    .then(function (r) { return r.json(); })
+    .then(function (data) {
+      if (data && data.available && data.epub && data.audio) {
+        state.sampleData = data;
+        if (sampleBtn) { sampleBtn.classList.remove("hidden"); }
+      }
+    })
+    .catch(function () {});
+
+  if (sampleBtn) {
+    sampleBtn.addEventListener("click", function () {
+      if (!state.sampleData) { return; }
+      if (localEpubInput) { localEpubInput.value = state.sampleData.epub; }
+      if (localAudioInput) { localAudioInput.value = state.sampleData.audio; }
+      setError("");
+      updateRunReady();
+    });
+  }
+
+  // Segmented engine controls (Model, Highlighting, Format, DAW)
+  function wireSegmented(selector, attr, onSelect) {
+    var btns = Array.prototype.slice.call(document.querySelectorAll(selector));
+    btns.forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        var val = btn.dataset[attr] || "";
+        btns.forEach(function (other) {
+          var on = other === btn;
+          other.classList.toggle("active", on);
+          other.setAttribute("aria-pressed", on ? "true" : "false");
+        });
+        onSelect(val);
       });
     });
+  }
+  var modelHintEl = document.getElementById("model-hint");
+  wireSegmented("[data-model]", "model", function (val) {
+    state.model = val || "large-v3-turbo";
+    if (modelHintEl) { modelHintEl.textContent = MODEL_HINTS[state.model] || state.model; }
+  });
+  wireSegmented("[data-granularity]", "granularity", function (val) {
+    state.granularity = val || "sentence";
+  });
+  wireSegmented("[data-preset]", "preset", function (val) {
+    state.preset = val || "standard";
+  });
+  wireSegmented("[data-daw]", "daw", function (val) {
+    state.daw = val || "reaper";
   });
 
   function updateRunReady() {
@@ -2572,9 +3468,7 @@ _STUDIO_JS = r"""
     var hintEl = document.getElementById("run-hint");
     if (CONFIG.envReady === false) {
       runBtn.disabled = true;
-      if (hintEl) {
-        hintEl.textContent = "Install required tools shown in Environment before running.";
-      }
+      if (hintEl) { hintEl.textContent = "Check Environment diagnostics"; }
       return;
     }
     runBtn.disabled = !ready;
@@ -2583,10 +3477,10 @@ _STUDIO_JS = r"""
         hintEl.textContent = "Uploading files...";
       } else if (!ready) {
         hintEl.textContent = state.inputMode === "upload"
-          ? "Add an EPUB and at least one audio file to begin."
-          : "Enter both EPUB and audio paths to begin.";
+          ? "Add EPUB + audio to start"
+          : "Enter EPUB + audio paths";
       } else {
-        hintEl.textContent = "Runs locally on this machine. Files never leave your computer.";
+        hintEl.textContent = "Ready";
       }
     }
   }
@@ -2594,11 +3488,13 @@ _STUDIO_JS = r"""
   // Upload list rendering
   function renderUploadList(kind) {
     var listEl = document.getElementById(kind === "epub" ? "epub-file-list" : "audio-file-list");
+    var zoneEl = document.getElementById(kind === "epub" ? "drop-epub" : "drop-audio");
     if (!listEl) { return; }
     listEl.innerHTML = "";
     var items = kind === "epub"
       ? (state.uploads.epub ? [state.uploads.epub] : [])
       : state.uploads.audio;
+    if (zoneEl) { zoneEl.classList.toggle("has-files", items.length > 0); }
     items.forEach(function (item) {
       var chip = document.createElement("div");
       chip.className = "file-chip";
@@ -2613,7 +3509,8 @@ _STUDIO_JS = r"""
       rmBtn.type = "button";
       rmBtn.className = "chip-remove";
       rmBtn.title = "Remove";
-      rmBtn.textContent = "x";
+      rmBtn.setAttribute("aria-label", "Remove " + item.name);
+      rmBtn.textContent = "\u00d7";
       rmBtn.addEventListener("click", function (ev) {
         ev.stopPropagation();
         removeUpload(kind, item.name);
@@ -2770,67 +3667,126 @@ _STUDIO_JS = r"""
   wireDropZone("drop-epub", "input-epub", "epub");
   wireDropZone("drop-audio", "input-audio", "audio");
 
-  // Job submission & live polling
-  var jobCard = document.getElementById("job-card");
-  var jobStatusEl = document.getElementById("job-status-pill");
-  var jobCalloutEl = document.getElementById("job-callout");
-  var jobMetaEl = document.getElementById("job-meta");
-  var jobLogEl = document.getElementById("job-log");
-  var jobAlertEl = document.getElementById("job-alert");
-  var resultPanel = document.getElementById("result-panel");
-  var resultMetricsEl = document.getElementById("result-metrics");
-  var resultActionsEl = document.getElementById("result-actions");
+  // Stage switching (idle | running | completed | failed)
+  var stageIdle = document.getElementById("stage-idle");
+  var stageRunning = document.getElementById("stage-running");
+  var stageCompleted = document.getElementById("stage-completed");
+  var stageFailed = document.getElementById("stage-failed");
 
-  function statusClass(status) {
-    if (status === "succeeded") { return "pill pill-ok"; }
-    if (status === "completed_with_warnings") { return "pill pill-warn"; }
-    if (status === "failed") { return "pill pill-err"; }
-    if (status === "running") { return "pill pill-info"; }
-    return "pill";
+  function setStage(name) {
+    if (stageIdle) { stageIdle.classList.toggle("hidden", name !== "idle"); }
+    if (stageRunning) { stageRunning.classList.toggle("hidden", name !== "running"); }
+    if (stageCompleted) { stageCompleted.classList.toggle("hidden", name !== "completed"); }
+    if (stageFailed) { stageFailed.classList.toggle("hidden", name !== "failed"); }
   }
 
-  function statusLabel(status) {
-    if (status === "queued") { return "Queued"; }
-    if (status === "running") { return "Running"; }
-    if (status === "succeeded") { return "Complete"; }
-    if (status === "completed_with_warnings") { return "Complete with warnings"; }
-    if (status === "failed") { return "Failed"; }
-    return status || "Unknown";
+  // Live 4-stage pipeline parser
+  var runTitleEl = document.getElementById("run-title");
+  var runElapsedEl = document.getElementById("run-elapsed");
+  var runLogEl = document.getElementById("run-log");
+  var liveSteps = [1, 2, 3, 4].map(function (n) {
+    return {
+      el: document.getElementById("live-step-" + n),
+      ind: document.getElementById("live-ind-" + n),
+      snip: document.getElementById("live-snip-" + n)
+    };
+  });
+
+  function compactSnippet(line) {
+    var clean = String(line || "").replace(/\s+/g, " ").trim();
+    // Hide long absolute temp directory prefixes while keeping filenames readable
+    clean = clean.replace(/[A-Za-z]:\\[^\s]*\\([^\\\s]+)/g, "$1");
+    clean = clean.replace(/\/(?:tmp|var|Users|home)[^\s]*\/([^/\s]+)/g, "$1");
+    if (clean.length > 72) { return clean.slice(0, 69) + "..."; }
+    return clean;
   }
 
-  function setStatusPill(el, status) {
-    if (!el) { return; }
-    el.className = statusClass(status);
-    el.textContent = "";
-    var dot = document.createElement("span");
-    dot.className = "pill-dot";
-    el.appendChild(dot);
-    el.appendChild(document.createTextNode(statusLabel(status)));
+  function classifyLogStage(line) {
+    var low = String(line || "").toLowerCase().trim();
+    if (!low) { return 0; }
+    if (
+      low.indexOf("wrote") !== -1 || low.indexOf("patched") !== -1 ||
+      low.indexOf("packag") !== -1
+    ) {
+      return 4;
+    }
+    if (
+      low.indexOf("align") !== -1 || low.indexOf("refin") !== -1 ||
+      low.indexOf("analyz") !== -1
+    ) {
+      return 3;
+    }
+    if (
+      low.indexOf("prepar") !== -1 || low.indexOf("transcrib") !== -1 ||
+      low.indexOf("whisper") !== -1 || low.indexOf("cache") !== -1 || low.indexOf("audio") !== -1
+    ) {
+      return 2;
+    }
+    if (
+      low.indexOf("reading") !== -1 || low.indexOf("starting") !== -1 ||
+      low.indexOf("probe") !== -1
+    ) {
+      return 1;
+    }
+    return 0;
   }
 
-  function updateJobCallout(job) {
-    if (!jobCalloutEl) { return; }
-    if (job.status === "queued") {
-      jobCalloutEl.className = "status-callout";
-      jobCalloutEl.textContent = "Queued for local execution on this machine.";
-    } else if (job.status === "running") {
-      jobCalloutEl.className = "status-callout";
-      jobCalloutEl.textContent = job.mode === "build"
-        ? "Aligning manuscript and narration locally. Live output streams below."
-        : "Analyzing narration discrepancies locally. Live output streams below.";
-    } else if (job.status === "succeeded") {
-      jobCalloutEl.className = "status-callout callout-ok";
-      jobCalloutEl.textContent = job.mode === "build"
-        ? "Read-Along EPUB built locally. Review metrics and artifacts below."
-        : "Proofing bundle ready. Open the workbench or download artifacts below.";
-    } else if (job.status === "completed_with_warnings") {
-      jobCalloutEl.className = "status-callout callout-warn";
-      jobCalloutEl.textContent = "Finished with alignment warnings. Inspect the proofing report.";
-    } else if (job.status === "failed") {
-      jobCalloutEl.className = "status-callout callout-err";
-      jobCalloutEl.textContent = "Execution stopped with an error. Check details below.";
+  function setStepIndicator(indEl, stepState) {
+    if (!indEl) { return; }
+    indEl.innerHTML = "";
+    if (stepState === "done") {
+      indEl.innerHTML =
+        '<svg class="step-check" viewBox="0 0 16 16" fill="none" aria-hidden="true">' +
+        '<path d="M3.2 8.4L6.5 11.7L13 4.6" stroke="currentColor" stroke-width="1.8" ' +
+        'stroke-linecap="round" stroke-linejoin="round"/></svg>';
+    } else if (stepState === "active") {
+      var dot = document.createElement("span");
+      dot.className = "pulse-dot";
+      indEl.appendChild(dot);
+    } else {
+      var ring = document.createElement("span");
+      ring.className = "step-ring";
+      indEl.appendChild(ring);
     }
   }
+
+  function updateLivePipeline(logs, doneAll) {
+    var activeStage = 1;
+    var snippets = { 1: "Waiting...", 2: "Waiting...", 3: "Waiting...", 4: "Waiting..." };
+    logs.forEach(function (line) {
+      var st = classifyLogStage(line);
+      if (st > 0) {
+        if (st > activeStage) { activeStage = st; }
+        snippets[st] = compactSnippet(line);
+      } else {
+        snippets[activeStage] = compactSnippet(line);
+      }
+    });
+    liveSteps.forEach(function (step, idx) {
+      var num = idx + 1;
+      var st = "pending";
+      if (doneAll || num < activeStage) { st = "done"; }
+      else if (num === activeStage) { st = "active"; }
+      if (step.el) { step.el.dataset.state = st; }
+      setStepIndicator(step.ind, st);
+      if (step.snip) {
+        step.snip.textContent = st === "pending" ? "Queued" : snippets[num];
+      }
+    });
+  }
+
+  // Completed & Failed Stage Rendering
+  var resultStatusEl = document.getElementById("result-status");
+  var resultMetricsEl = document.getElementById("result-metrics");
+  var resultActionsEl = document.getElementById("result-actions");
+  var completedWarningEl = document.getElementById("completed-warning");
+  var completedLogDrawer = document.getElementById("completed-log-drawer");
+  var completedLogEl = document.getElementById("completed-log");
+  var noProofWrap = document.getElementById("no-proof-wrap");
+  var artifactListEl = document.getElementById("artifact-list");
+  var artifactTipEl = document.getElementById("artifact-tip");
+  var failedMsgEl = document.getElementById("failed-msg");
+  var failedLogEl = document.getElementById("failed-log");
 
   function addMetric(parent, value, label, cls) {
     var seg = document.createElement("span");
@@ -2848,112 +3804,205 @@ _STUDIO_JS = r"""
     parent.appendChild(seg);
   }
 
-  function renderResult(job) {
-    if (!resultPanel || !resultMetricsEl || !resultActionsEl) { return; }
-    resultMetricsEl.innerHTML = "";
-    resultActionsEl.innerHTML = "";
-    var m = job.metrics || {};
-    if (job.mode === "build") {
-      if (m.coverage_rate !== undefined && m.coverage_rate !== null) {
-        addMetric(resultMetricsEl, formatPct(m.coverage_rate), "TIMED", "metric-ok");
-      }
-      if (m.token_match_rate !== undefined && m.token_match_rate !== null) {
-        addMetric(resultMetricsEl, formatPct(m.token_match_rate), "MATCH", "");
-      }
-      if (m.max_drift !== undefined && m.max_drift !== null) {
-        var driftCls = m.within_threshold === false ? "metric-warn" : "metric-ok";
-        addMetric(resultMetricsEl, Number(m.max_drift).toFixed(2) + "s", "MAX DRIFT", driftCls);
-      }
-      if (m.device) {
-        addMetric(resultMetricsEl, String(m.device).toUpperCase(), "", "metric-info");
-      }
-      addMetric(resultMetricsEl, Number(job.elapsed_seconds || 0).toFixed(1) + "s", "", "");
-    } else {
-      addMetric(resultMetricsEl, String(m.total_issues || 0), "ISSUES", "");
-      addMetric(resultMetricsEl, String(m.omission || 0), "OMISSIONS", "");
-      addMetric(resultMetricsEl, String(m.substitution || 0), "SUBSTITUTIONS", "");
-      addMetric(resultMetricsEl, String(m.insertion || 0), "INSERTIONS", "");
-      addMetric(resultMetricsEl, String(m.long_pause || 0), "PAUSES", "");
-      if (m.coverage_rate !== undefined && m.coverage_rate !== null) {
-        addMetric(resultMetricsEl, formatPct(m.coverage_rate), "TIMED", "metric-ok");
-      }
-    }
-
-    if (job.proof_url) {
-      var openBtn = document.createElement("a");
-      openBtn.href = job.proof_url;
-      openBtn.target = "_blank";
-      openBtn.rel = "noopener";
-      openBtn.className = "btn-primary";
-      openBtn.textContent = "Open Proofing & Read-Along Workbench";
-      resultActionsEl.appendChild(openBtn);
-    }
-
-    (job.artifacts || []).forEach(function (art) {
-      if (art.kind === "proof_html") { return; }
-      var link = document.createElement("a");
-      link.href = art.download_url || art.url;
-      link.className = "dl-link";
-      link.setAttribute("download", art.filename || "");
-      var label = document.createElement("span");
-      label.textContent = art.label || art.filename;
+  function makeDownloadBtn(art, labelText, primary) {
+    var link = document.createElement("a");
+    link.href = art.download_url || art.url;
+    link.className = primary ? "bar-btn bar-btn-primary" : "bar-btn";
+    link.setAttribute("download", art.filename || "");
+    var span = document.createElement("span");
+    span.textContent = labelText;
+    link.appendChild(span);
+    if (art.size) {
       var sz = document.createElement("span");
-      sz.className = "dl-size";
+      sz.className = "bar-btn-size";
       sz.textContent = formatBytes(art.size);
-      link.appendChild(label);
       link.appendChild(sz);
-      resultActionsEl.appendChild(link);
-    });
-
-    resultPanel.classList.remove("hidden");
+    }
+    return link;
   }
 
+  function renderCompleted(job) {
+    if (resultStatusEl) {
+      var isWarn = job.status === "completed_with_warnings";
+      resultStatusEl.className = isWarn ? "status-pill status-warn" : "status-pill status-ok";
+      resultStatusEl.innerHTML = "";
+      var dot = document.createElement("span");
+      dot.className = "pill-dot";
+      resultStatusEl.appendChild(dot);
+      resultStatusEl.appendChild(document.createTextNode(isWarn ? "Warnings" : "Complete"));
+    }
+    if (completedWarningEl) {
+      if (job.warning) {
+        completedWarningEl.textContent = job.warning;
+        completedWarningEl.classList.remove("hidden");
+      } else {
+        completedWarningEl.classList.add("hidden");
+      }
+    }
+
+    if (resultMetricsEl) {
+      resultMetricsEl.innerHTML = "";
+      var m = job.metrics || {};
+      if (job.mode === "build") {
+        if (m.coverage_rate !== undefined && m.coverage_rate !== null) {
+          addMetric(resultMetricsEl, formatPct(m.coverage_rate), "TIMED", "metric-ok");
+        }
+        if (m.token_match_rate !== undefined && m.token_match_rate !== null) {
+          addMetric(resultMetricsEl, formatPct(m.token_match_rate), "MATCH", "");
+        }
+        if (m.max_drift !== undefined && m.max_drift !== null) {
+          var driftCls = m.within_threshold === false ? "metric-warn" : "metric-ok";
+          addMetric(resultMetricsEl, Number(m.max_drift).toFixed(2) + "s", "DRIFT", driftCls);
+        }
+        if (m.device) {
+          addMetric(resultMetricsEl, String(m.device).toUpperCase(), "", "metric-info");
+        }
+        addMetric(resultMetricsEl, Number(job.elapsed_seconds || 0).toFixed(1) + "s", "", "");
+      } else {
+        addMetric(resultMetricsEl, String(m.total_issues || 0), "ISSUES", "");
+        addMetric(resultMetricsEl, String(m.omission || 0), "OMIT", "");
+        addMetric(resultMetricsEl, String(m.substitution || 0), "SUB", "");
+        addMetric(resultMetricsEl, String(m.insertion || 0), "INS", "");
+        addMetric(resultMetricsEl, String(m.long_pause || 0), "PAUSE", "");
+        if (m.coverage_rate !== undefined && m.coverage_rate !== null) {
+          addMetric(resultMetricsEl, formatPct(m.coverage_rate), "TIMED", "metric-ok");
+        }
+      }
+    }
+
+    if (resultActionsEl) {
+      resultActionsEl.innerHTML = "";
+      var arts = job.artifacts || [];
+      var byKind = {};
+      arts.forEach(function (a) { byKind[a.kind] = a; });
+
+      if (byKind.epub) {
+        resultActionsEl.appendChild(makeDownloadBtn(byKind.epub, "Download EPUB", true));
+      } else if (byKind.pickups_md) {
+        resultActionsEl.appendChild(makeDownloadBtn(byKind.pickups_md, "Download Pickups", true));
+      }
+      if (byKind.pickups_csv) {
+        resultActionsEl.appendChild(makeDownloadBtn(byKind.pickups_csv, "CSV", false));
+      }
+      if (byKind.markers) {
+        resultActionsEl.appendChild(makeDownloadBtn(byKind.markers, "DAW Markers", false));
+      }
+      if (byKind.report_json) {
+        resultActionsEl.appendChild(makeDownloadBtn(byKind.report_json, "Report JSON", false));
+      }
+
+      var logBtn = document.createElement("button");
+      logBtn.type = "button";
+      logBtn.className = "bar-btn";
+      logBtn.textContent = "Console Log";
+      logBtn.addEventListener("click", function () {
+        if (completedLogDrawer) { completedLogDrawer.classList.toggle("hidden"); }
+      });
+      resultActionsEl.appendChild(logBtn);
+
+      if (job.proof_url) {
+        var openTab = document.createElement("a");
+        openTab.href = job.proof_url;
+        openTab.target = "_blank";
+        openTab.rel = "noopener";
+        openTab.className = "bar-btn";
+        openTab.textContent = "Open Full Tab \u2197";
+        resultActionsEl.appendChild(openTab);
+      }
+    }
+
+    if (completedLogDrawer) { completedLogDrawer.classList.add("hidden"); }
+    if (completedLogEl) { completedLogEl.textContent = state.allLogs.join("\n"); }
+
+    if (job.proof_url && workbenchFrame) {
+      if (noProofWrap) { noProofWrap.classList.add("hidden"); }
+      workbenchFrame.classList.remove("hidden");
+      var sep = job.proof_url.indexOf("?") === -1 ? "?" : "&";
+      workbenchFrame.src = job.proof_url + sep + "embed=1";
+    } else {
+      if (workbenchFrame) {
+        workbenchFrame.classList.add("hidden");
+        workbenchFrame.src = "about:blank";
+      }
+      if (noProofWrap && artifactListEl) {
+        artifactListEl.innerHTML = "";
+        var epubName = "your-book-readalong.epub";
+        (job.artifacts || []).forEach(function (art) {
+          if (art.kind === "epub" && art.filename) { epubName = art.filename; }
+          var row = document.createElement("a");
+          row.className = "artifact-row";
+          row.href = art.download_url || art.url;
+          row.setAttribute("download", art.filename || "");
+          var left = document.createElement("div");
+          var nm = document.createElement("div");
+          nm.className = "artifact-row-name";
+          nm.textContent = art.label || art.filename;
+          var fn = document.createElement("div");
+          fn.className = "artifact-row-file";
+          fn.textContent = art.filename || "";
+          left.appendChild(nm);
+          left.appendChild(fn);
+          var sz = document.createElement("span");
+          sz.className = "bar-btn-size";
+          sz.textContent = formatBytes(art.size);
+          row.appendChild(left);
+          row.appendChild(sz);
+          artifactListEl.appendChild(row);
+        });
+        if (artifactTipEl) {
+          artifactTipEl.textContent = "Verify locally anytime: readalign check " + epubName;
+        }
+        noProofWrap.classList.remove("hidden");
+      }
+    }
+    setStage("completed");
+  }
+
+  function renderFailed(job) {
+    if (failedMsgEl) {
+      failedMsgEl.textContent = job.error || "Execution failed. Inspect console output below.";
+    }
+    if (failedLogEl) {
+      failedLogEl.textContent = state.allLogs.join("\n");
+    }
+    setStage("failed");
+  }
+
+  // Live job polling
   function pollJob() {
     if (!state.activeJobId) { return; }
     fetch("/api/jobs/" + encodeURIComponent(state.activeJobId) + "?since=" + state.logOffset)
       .then(function (r) { return r.json(); })
       .then(function (job) {
         if (!job || !job.id) { return; }
-        if (jobStatusEl) {
-          setStatusPill(jobStatusEl, job.status);
+        if (runElapsedEl) {
+          runElapsedEl.textContent = Number(job.elapsed_seconds || 0).toFixed(1) + "s";
         }
-        updateJobCallout(job);
-        if (jobMetaEl) {
-          jobMetaEl.textContent = job.mode.toUpperCase() + "  |  " +
-            Number(job.elapsed_seconds || 0).toFixed(1) + "s";
+        if (job.logs && job.logs.length) {
+          state.allLogs = state.allLogs.concat(job.logs);
+          state.logOffset = Number(job.log_total || state.allLogs.length);
+          if (runLogEl) {
+            runLogEl.textContent = state.allLogs.join("\n");
+            runLogEl.scrollTop = runLogEl.scrollHeight;
+          }
         }
-        if (job.logs && job.logs.length && jobLogEl) {
-          var prefix = state.logOffset > 0 ? "\n" : "";
-          jobLogEl.textContent += prefix + job.logs.join("\n");
-          jobLogEl.scrollTop = jobLogEl.scrollHeight;
-          state.logOffset = Number(job.log_total || (state.logOffset + job.logs.length));
-        }
+        updateLivePipeline(state.allLogs, false);
 
         if (job.status === "queued" || job.status === "running") {
-          state.pollTimer = window.setTimeout(pollJob, 650);
+          state.pollTimer = window.setTimeout(pollJob, 550);
           return;
         }
 
-        if (jobAlertEl) {
-          if (job.error) {
-            jobAlertEl.className = "inline-alert alert-err";
-            jobAlertEl.textContent = job.error;
-            jobAlertEl.classList.remove("hidden");
-          } else if (job.warning) {
-            jobAlertEl.className = "inline-alert alert-warn";
-            jobAlertEl.textContent = job.warning;
-            jobAlertEl.classList.remove("hidden");
-          } else {
-            jobAlertEl.classList.add("hidden");
-          }
-        }
         if (job.status === "succeeded" || job.status === "completed_with_warnings") {
-          renderResult(job);
+          updateLivePipeline(state.allLogs, true);
+          renderCompleted(job);
+        } else {
+          renderFailed(job);
         }
         updateRunReady();
       })
       .catch(function () {
-        state.pollTimer = window.setTimeout(pollJob, 1500);
+        state.pollTimer = window.setTimeout(pollJob, 1400);
       });
   }
 
@@ -2970,12 +4019,13 @@ _STUDIO_JS = r"""
       epub_path: localEpubInput ? localEpubInput.value.trim() : "",
       audio_path: localAudioInput ? localAudioInput.value.trim() : "",
       out_dir: (document.getElementById("local-out") || {}).value || "",
-      model: (document.getElementById("opt-model") || {}).value || "large-v3-turbo",
+      model: state.model,
       granularity: state.granularity,
-      preset: (document.getElementById("opt-preset") || {}).value || "standard",
+      preset: state.preset,
       proof_report: Boolean((document.getElementById("opt-proof-report") || {}).checked),
       language: ((document.getElementById("opt-language") || {}).value || "").trim(),
-      daw: (document.getElementById("opt-daw") || {}).value || "reaper",
+      aligner: ((document.getElementById("opt-aligner") || {}).value || "").trim(),
+      daw: state.daw,
       long_pause_seconds: Number((document.getElementById("opt-pause") || {}).value || 2.5),
       skip_doc: ((document.getElementById("opt-skip-doc") || {}).value || "").trim(),
       batch_size: Number((document.getElementById("opt-batch-size") || {}).value || 1),
@@ -3002,14 +4052,16 @@ _STUDIO_JS = r"""
         }
         state.activeJobId = res.data.id;
         state.logOffset = 0;
-        if (jobCard) { jobCard.classList.remove("hidden"); }
-        if (resultPanel) { resultPanel.classList.add("hidden"); }
-        if (jobAlertEl) { jobAlertEl.classList.add("hidden"); }
-        if (jobLogEl) { jobLogEl.textContent = ""; }
-        if (jobStatusEl) {
-          setStatusPill(jobStatusEl, "queued");
+        state.allLogs = [];
+        if (runTitleEl) {
+          runTitleEl.textContent = state.mode === "build"
+            ? "Building Read-Along EPUB"
+            : "Proofing Audiobook";
         }
-        updateJobCallout({ status: "queued", mode: state.mode });
+        if (runElapsedEl) { runElapsedEl.textContent = "0.0s"; }
+        if (runLogEl) { runLogEl.textContent = ""; }
+        updateLivePipeline([], false);
+        setStage("running");
         pollJob();
       })
       .catch(function (err) {
@@ -3021,9 +4073,22 @@ _STUDIO_JS = r"""
   if (runBtn) {
     runBtn.addEventListener("click", startJob);
   }
+  document.addEventListener("keydown", function (ev) {
+    if (ev.key === "Escape") {
+      setDrawerOpen(false);
+      return;
+    }
+    if ((ev.ctrlKey || ev.metaKey) && ev.key === "Enter") {
+      if (runBtn && !runBtn.disabled) {
+        ev.preventDefault();
+        startJob();
+      }
+    }
+  });
 
   setMode("build");
   setInputMode("upload");
+  setStage("idle");
   updateRunReady();
 })();
 """
@@ -3035,22 +4100,23 @@ def render_studio_html(
     doctor_info: dict[str, Any],
     max_upload_bytes: int = DEFAULT_MAX_UPLOAD_BYTES,
 ) -> str:
-    """Render the zero-dependency Studio Web Workbench HTML page."""
+    """Render the zero-dependency Booyaka Instrument Studio Web Workbench HTML page."""
     accel = doctor_info.get("accelerator") or {}
-    accel_device = accel.get("device", "cpu")
-    accel_label = accel.get("label") or "CPU mode"
+    accel_device = str(accel.get("device") or "cpu").lower()
+    accel_full_label = str(accel.get("label") or "CPU mode")
+    accel_short = _short_accel_label(accel)
     if accel_device in {"cuda", "mlx"}:
-        accel_pill_cls = "pill pill-ok"
+        accel_cls = "telem-seg telem-ok"
     elif accel.get("warning"):
-        accel_pill_cls = "pill pill-warn"
+        accel_cls = "telem-seg telem-warn"
     else:
-        accel_pill_cls = "pill"
+        accel_cls = "telem-seg"
 
     ffmpeg_ok = bool((doctor_info.get("ffmpeg") or {}).get("ok")) and bool(
         (doctor_info.get("ffprobe") or {}).get("ok")
     )
-    ffmpeg_pill_cls = "pill pill-ok" if ffmpeg_ok else "pill pill-err"
-    ffmpeg_label = "ffmpeg ok" if ffmpeg_ok else "ffmpeg missing"
+    ffmpeg_cls = "telem-seg telem-ok" if ffmpeg_ok else "telem-seg telem-err"
+    ffmpeg_label = "FFMPEG OK" if ffmpeg_ok else "FFMPEG MISSING"
 
     doctor_text = format_doctor_report(doctor_info)
     audio_accept = ",".join(sorted(AUDIO_EXTENSIONS))
@@ -3060,68 +4126,101 @@ def render_studio_html(
         "envReady": bool(doctor_info.get("ok")),
     }
 
+    epub_svg = (
+        '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">'
+        '<path d="M3 2.5h7.5L13 5v8.5H3V2.5z" stroke="currentColor" stroke-width="1.25"/>'
+        '<path d="M5.5 7h5M5.5 9.75h5" stroke="currentColor" stroke-width="1.2"/>'
+        "</svg>"
+    )
+    audio_svg = (
+        '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">'
+        '<path d="M2.5 6.5v3M5.25 4.25v7.5M8 2.5v11M10.75 4.75v6.5M13.5 6.5v3" '
+        'stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/>'
+        "</svg>"
+    )
+    chevron_svg = (
+        '<svg class="{cls}" viewBox="0 0 16 16" fill="none" aria-hidden="true">'
+        '<path d="M4.25 6.25L8 10l3.75-3.75" stroke="currentColor" stroke-width="1.4" '
+        'stroke-linecap="round" stroke-linejoin="round"/>'
+        "</svg>"
+    )
+    sun_svg = (
+        '<svg id="icon-sun" class="hidden" width="15" height="15" viewBox="0 0 16 16" '
+        'fill="none" aria-hidden="true">'
+        '<circle cx="8" cy="8" r="3" stroke="currentColor" stroke-width="1.35"/>'
+        '<path d="M8 1.75v1.5M8 12.75v1.5M1.75 8h1.5M12.75 8h1.5'
+        'M3.6 3.6l1.05 1.05M11.35 11.35l1.05 1.05M12.4 3.6l-1.05 1.05'
+        'M4.65 11.35L3.6 12.4" stroke="currentColor" stroke-width="1.3" '
+        'stroke-linecap="round"/>'
+        "</svg>"
+    )
+    moon_svg = (
+        '<svg id="icon-moon" width="15" height="15" viewBox="0 0 16 16" '
+        'fill="none" aria-hidden="true">'
+        '<path d="M12.75 9.9A5.25 5.25 0 0 1 6.1 3.25a5.5 5.5 0 1 0 6.65 6.65z" '
+        'stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/>'
+        "</svg>"
+    )
+
     return (
         "<!doctype html>\n"
         '<html lang="en">\n'
         "<head>\n"
         '<meta charset="utf-8">\n'
         '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
-        "<title>readalign Studio</title>\n"
+        "<title>readalign / STUDIO</title>\n"
         f"<style>{_STUDIO_CSS}</style>\n"
         "</head>\n"
         "<body>\n"
-        '<header class="studio-header">\n'
-        '<div class="header-inner">\n'
-        '<div class="brand">'
-        '<span class="brand-mark" aria-hidden="true"></span>'
-        "<h1>readalign Studio</h1>"
-        f'<span class="brand-ver">v{html.escape(__version__)}</span>'
+        '<div class="studio-shell">\n'
+        '<header class="topbar">\n'
+        '<div class="topbar-left">\n'
+        f"{_BOOYAKA_EMBLEM_SVG}\n"
+        '<span class="brand-name">readalign</span>\n'
+        '<span class="brand-sep" aria-hidden="true">/</span>\n'
+        '<span class="brand-sub">STUDIO</span>\n'
+        f'<span class="brand-ver">v{html.escape(__version__)}</span>\n'
         "</div>\n"
-        '<div class="header-right">\n'
-        f'<span class="{accel_pill_cls}" title="{html.escape(str(accel.get("detail") or ""))}">'
-        f'<span class="pill-dot"></span>{html.escape(str(accel_label))}</span>\n'
-        f'<span class="{ffmpeg_pill_cls}">'
-        f'<span class="pill-dot"></span>{html.escape(ffmpeg_label)}</span>\n'
-        '<button type="button" class="hdr-btn" id="doctor-toggle">Environment</button>\n'
-        '<button type="button" class="hdr-btn" id="theme-toggle" '
-        'title="Switch light/dark theme">Dark</button>\n'
-        "</div>\n"
+        '<nav class="topbar-tabs" role="tablist" aria-label="Studio workflow">\n'
+        '<button type="button" class="mode-tab active" role="tab" aria-selected="true" '
+        'data-mode="build">Build Read-Along</button>\n'
+        '<button type="button" class="mode-tab" role="tab" aria-selected="false" '
+        'data-mode="proof">Proof Audiobook</button>\n'
+        "</nav>\n"
+        '<div class="topbar-right">\n'
+        f'<button type="button" class="telemetry-btn" id="doctor-toggle" '
+        f'title="{html.escape(accel_full_label)} | Click for environment diagnostics">\n'
+        f'<span class="{accel_cls}"><span class="telem-dot"></span>'
+        f"{html.escape(accel_short)}</span>\n"
+        f'<span class="{ffmpeg_cls}">{html.escape(ffmpeg_label)}</span>\n'
+        "</button>\n"
+        '<button type="button" class="icon-btn" id="theme-toggle" '
+        'aria-label="Switch light/dark theme" title="Switch light/dark theme">'
+        f"{sun_svg}{moon_svg}</button>\n"
         "</div>\n"
         "</header>\n"
-        '<main class="main-wrap">\n'
-        '<section id="doctor-panel" class="doctor-panel hidden" aria-label="Environment check">\n'
-        '<div class="doctor-head">'
-        "<h2>00 \u00b7 ENVIRONMENT DIAGNOSTICS</h2>"
-        '<button type="button" class="hdr-btn" id="doctor-refresh">Re-check</button>'
-        "</div>\n"
-        f'<pre class="doctor-pre" id="doctor-pre">{html.escape(doctor_text)}</pre>\n'
-        "</section>\n"
-        '<div class="mode-bar">\n'
-        '<div class="seg-tabs" role="tablist" aria-label="Studio workflow">\n'
-        '<button type="button" class="seg-tab active" role="tab" aria-selected="true" '
-        'data-mode="build">Build Read-Along EPUB</button>\n'
-        '<button type="button" class="seg-tab" role="tab" aria-selected="false" '
-        'data-mode="proof">Proof Audiobook</button>\n'
-        "</div>\n"
-        '<p class="mode-subtitle" id="mode-subtitle">'
-        "Align your ebook and audiobook into a single EPUB 3 with Media Overlays.</p>\n"
-        "</div>\n"
-        '<section class="card" aria-label="Book and audio inputs">\n'
-        '<div class="card-head">\n'
-        '<h2 class="card-title">01 \u00b7 INPUTS</h2>\n'
-        '<div class="input-mode-toggle" role="group" aria-label="Input method">\n'
-        '<button type="button" class="input-mode-btn active" data-input-mode="upload">'
-        "Upload files</button>\n"
-        '<button type="button" class="input-mode-btn" data-input-mode="local">'
+        '<div class="studio-body">\n'
+        '<aside class="control-rail" aria-label="Studio controls">\n'
+        '<div class="rail-scroll">\n'
+        '<section class="rail-sec" aria-label="Source files">\n'
+        '<div class="sec-head">\n'
+        '<h2 class="sec-title">01 / SOURCE</h2>\n'
+        '<div class="seg-bar seg-bar-compact" role="group" aria-label="Input method">\n'
+        '<button type="button" class="seg-opt active" data-input-mode="upload">'
+        "Drop files</button>\n"
+        '<button type="button" class="seg-opt" data-input-mode="local">'
         "Local paths</button>\n"
         "</div>\n"
         "</div>\n"
-        '<div id="input-upload-wrap">\n'
-        '<div class="drop-grid">\n'
+        '<div id="input-upload-wrap" class="drop-stack">\n'
         '<div class="drop-zone" id="drop-epub" tabindex="0" role="button" '
         'aria-label="Upload EPUB file">\n'
-        '<div class="drop-label">Ebook (.epub)</div>\n'
-        '<div class="drop-hint">Drag and drop a DRM-free EPUB here, or click to browse.</div>\n'
+        f'<div class="drop-top"><span class="drop-icon">{epub_svg}</span>'
+        '<div class="drop-copy">'
+        '<div class="drop-title-row"><span class="drop-tag">EPUB</span>'
+        '<span class="drop-label">Ebook manuscript</span></div>'
+        '<div class="drop-hint">Drop DRM-free .epub or click to browse</div>'
+        "</div></div>\n"
         '<input type="file" id="input-epub" accept=".epub" class="hidden">\n'
         '<div class="progress-track hidden" id="epub-progress">'
         '<div class="progress-fill" id="epub-progress-fill"></div></div>\n'
@@ -3129,8 +4228,12 @@ def render_studio_html(
         "</div>\n"
         '<div class="drop-zone" id="drop-audio" tabindex="0" role="button" '
         'aria-label="Upload audiobook files">\n'
-        '<div class="drop-label">Audiobook (.mp3, .m4b, .m4a, .opus, .wav, .flac)</div>\n'
-        '<div class="drop-hint">Drop one file or multiple numbered chapter files.</div>\n'
+        f'<div class="drop-top"><span class="drop-icon">{audio_svg}</span>'
+        '<div class="drop-copy">'
+        '<div class="drop-title-row"><span class="drop-tag">AUDIO</span>'
+        '<span class="drop-label">Narration tracks</span></div>'
+        '<div class="drop-hint">Drop .mp3, .m4b, .m4a, .opus, .wav, .flac</div>'
+        "</div></div>\n"
         f'<input type="file" id="input-audio" accept="{html.escape(audio_accept)}" '
         'multiple class="hidden">\n'
         '<div class="progress-track hidden" id="audio-progress">'
@@ -3138,126 +4241,278 @@ def render_studio_html(
         '<div class="file-list" id="audio-file-list"></div>\n'
         "</div>\n"
         "</div>\n"
-        "</div>\n"
-        '<div id="input-local-wrap" class="local-grid hidden">\n'
+        '<div id="input-local-wrap" class="field-stack hidden">\n'
         '<div class="field">'
-        '<label for="local-epub">Local EPUB file path</label>'
-        '<input type="text" id="local-epub" class="text-input" '
-        'placeholder="e.g. D:\\Books\\my-book.epub or /Users/you/Books/my-book.epub">'
-        "</div>\n"
-        '<div class="field">'
-        '<label for="local-audio">Local audio file or folder path</label>'
-        '<input type="text" id="local-audio" class="text-input" '
-        'placeholder="e.g. D:\\Audiobooks\\MyBook\\ (folder or single .m4b/.mp3)">'
-        '<span class="field-help">Reads directly from disk without copying large files.</span>'
+        '<label class="field-label" for="local-epub">EPUB file path</label>'
+        '<input type="text" id="local-epub" class="text-input text-input-mono" '
+        'placeholder="/path/to/book.epub">'
         "</div>\n"
         '<div class="field">'
-        '<label for="local-out">Output folder (optional)</label>'
-        '<input type="text" id="local-out" class="text-input" '
-        'placeholder="Leave blank to save in a temporary Studio job folder">'
+        '<label class="field-label" for="local-audio">Audio file or folder</label>'
+        '<input type="text" id="local-audio" class="text-input text-input-mono" '
+        'placeholder="/path/to/audiobook.m4b or folder/">'
         "</div>\n"
+        '<div class="field">'
+        '<label class="field-label" for="local-out">Output folder (optional)</label>'
+        '<input type="text" id="local-out" class="text-input text-input-mono" '
+        'placeholder="Blank uses temporary Studio job dir">'
+        "</div>\n"
+        '<button type="button" id="load-sample-btn" class="ghost-btn hidden">'
+        "Load Aesop sample</button>\n"
         "</div>\n"
         "</section>\n"
-        '<section class="card" aria-label="Configuration">\n'
-        '<div class="card-head"><h2 class="card-title">02 \u00b7 CONFIGURATION</h2></div>\n'
-        '<div class="preset-grid">\n'
+        '<section class="rail-sec" aria-label="Engine configuration">\n'
+        '<div class="sec-head"><h2 class="sec-title">02 / ENGINE</h2></div>\n'
+        '<div class="field-stack">\n'
         '<div class="field">'
-        '<label for="opt-model">Transcription model</label>'
-        '<select id="opt-model" class="select-input">'
-        '<option value="large-v3-turbo" selected>Recommended (large-v3-turbo)</option>'
-        '<option value="small">Fast (small)</option>'
-        '<option value="tiny.en">Quick test (tiny.en)</option>'
-        "</select>"
+        '<span class="field-label">Whisper model</span>'
+        '<div class="seg-bar" role="group" aria-label="Transcription model">'
+        '<button type="button" class="seg-opt active" aria-pressed="true" '
+        'data-model="large-v3-turbo">Turbo</button>'
+        '<button type="button" class="seg-opt" aria-pressed="false" '
+        'data-model="small">Small</button>'
+        '<button type="button" class="seg-opt" aria-pressed="false" '
+        'data-model="tiny.en">Tiny</button>'
+        "</div>"
+        '<span class="field-hint" id="model-hint">large-v3-turbo \u00b7 best accuracy</span>'
         "</div>\n"
         '<div class="field build-only">'
-        '<label for="opt-preset">Format preset</label>'
-        '<select id="opt-preset" class="select-input">'
-        '<option value="standard" selected>Standard EPUB 3.3</option>'
-        '<option value="apple-books">Apple Books Read Aloud + Accessibility 1.1</option>'
-        "</select>"
-        "</div>\n"
-        '<div class="field build-only">'
-        "<label>Highlighting</label>"
-        '<div class="choice-row">'
-        '<button type="button" class="choice-btn active" data-granularity="sentence">'
-        "Sentence</button>"
-        '<button type="button" class="choice-btn" data-granularity="word">'
-        "Word-by-word</button>"
+        '<span class="field-label">Highlighting</span>'
+        '<div class="seg-bar" role="group" aria-label="Highlighting granularity">'
+        '<button type="button" class="seg-opt active" aria-pressed="true" '
+        'data-granularity="sentence">Sentence</button>'
+        '<button type="button" class="seg-opt" aria-pressed="false" '
+        'data-granularity="word">Word-by-word</button>'
         "</div>"
         "</div>\n"
+        '<div class="field build-only">'
+        '<span class="field-label">Format</span>'
+        '<div class="seg-bar" role="group" aria-label="Output format preset">'
+        '<button type="button" class="seg-opt active" aria-pressed="true" '
+        'data-preset="standard">EPUB 3.3</button>'
+        '<button type="button" class="seg-opt" aria-pressed="false" '
+        'data-preset="apple-books">Apple Books + A11y</button>'
+        "</div>"
         "</div>\n"
-        '<label class="check-row build-only">'
-        '<input type="checkbox" id="opt-proof-report" checked>'
-        "<span>Generate interactive proofing and read-along report</span>"
+        '<label class="switch-row build-only">'
+        '<span class="switch-copy">'
+        '<span class="switch-title">Proofing report</span>'
+        '<span class="switch-sub">Embed interactive Read-Along &amp; QA workbench</span>'
+        "</span>"
+        '<span class="sw-control">'
+        '<input type="checkbox" class="sw-input" id="opt-proof-report" checked>'
+        '<span class="sw-track" aria-hidden="true"><span class="sw-thumb"></span></span>'
+        "</span>"
         "</label>\n"
-        '<details class="advanced">\n'
-        "<summary>Advanced options</summary>\n"
-        '<div class="adv-grid">\n'
-        '<div class="field">'
-        '<label for="opt-language">Language (optional)</label>'
-        '<input type="text" id="opt-language" class="text-input" '
-        'placeholder="Auto-detect (e.g. en, es, fr)">'
+        '<div class="field proof-only hidden">'
+        '<span class="field-label">DAW markers</span>'
+        '<div class="seg-bar" role="group" aria-label="DAW marker format">'
+        '<button type="button" class="seg-opt active" aria-pressed="true" '
+        'data-daw="reaper">REAPER</button>'
+        '<button type="button" class="seg-opt" aria-pressed="false" '
+        'data-daw="audition">Audition</button>'
+        '<button type="button" class="seg-opt" aria-pressed="false" '
+        'data-daw="protools">Pro Tools</button>'
+        "</div>"
         "</div>\n"
-        '<div class="field">'
-        '<label for="opt-daw">DAW marker format</label>'
-        '<select id="opt-daw" class="select-input">'
-        '<option value="reaper" selected>Reaper (.csv)</option>'
-        '<option value="audition">Adobe Audition (.csv)</option>'
-        '<option value="protools">Pro Tools (.txt)</option>'
-        "</select>"
-        "</div>\n"
-        '<div class="field">'
-        '<label for="opt-pause">Long-pause threshold (seconds)</label>'
+        '<div class="field proof-only hidden">'
+        '<label class="field-label" for="opt-pause">Long-pause threshold</label>'
+        '<div class="input-unit-wrap">'
         '<input type="number" id="opt-pause" class="text-input" '
         'value="2.5" min="0.5" max="30" step="0.5">'
+        '<span class="input-unit">s</span>'
+        "</div>"
         "</div>\n"
-        '<div class="field">'
-        '<label for="opt-skip-doc">Skip documents (comma-separated globs)</label>'
-        '<input type="text" id="opt-skip-doc" class="text-input" '
-        'placeholder="e.g. cover.xhtml, toc.xhtml">'
+        '<label class="switch-row proof-only hidden">'
+        '<span class="switch-copy">'
+        '<span class="switch-title">Include low-ASR guesses</span>'
+        '<span class="switch-sub">Keep low-confidence Whisper diffs in pickup exports</span>'
+        "</span>"
+        '<span class="sw-control">'
+        '<input type="checkbox" class="sw-input" id="opt-low-conf">'
+        '<span class="sw-track" aria-hidden="true"><span class="sw-thumb"></span></span>'
+        "</span>"
+        "</label>\n"
         "</div>\n"
+        "</section>\n"
+        '<section class="rail-sec" aria-label="Advanced options">\n'
+        '<details class="adv-drawer">\n'
+        '<summary><span class="sec-title">03 / ADVANCED</span>'
+        f'{chevron_svg.format(cls="adv-chevron")}</summary>\n'
+        '<div class="adv-body">\n'
+        '<div class="adv-pair">'
         '<div class="field">'
-        '<label for="opt-batch-size">Whisper batch size</label>'
-        '<input type="number" id="opt-batch-size" class="text-input" '
+        '<label class="field-label" for="opt-language">Language</label>'
+        '<input type="text" id="opt-language" class="text-input" '
+        'placeholder="Auto (en, es, fr)">'
+        "</div>"
+        '<div class="field">'
+        '<label class="field-label" for="opt-batch-size">Batch size</label>'
+        '<input type="number" id="opt-batch-size" class="text-input text-input-mono" '
         'value="1" min="1" max="32" step="1">'
+        "</div>"
+        "</div>\n"
+        '<div class="field build-only">'
+        '<label class="field-label" for="opt-aligner">Forced aligner</label>'
+        '<div class="select-wrap">'
+        '<select id="opt-aligner" class="custom-select">'
+        '<option value="" selected>None (Whisper timestamps)</option>'
+        '<option value="qwen3">Qwen3-ForcedAligner (recommended)</option>'
+        '<option value="mms">MMS-300m (CC BY-NC 4.0)</option>'
+        "</select>"
+        f'{chevron_svg.format(cls="select-chevron")}'
+        "</div>"
         "</div>\n"
         '<div class="field">'
-        "<label>Confidence filtering</label>"
-        '<label class="check-row check-row-tight">'
-        '<input type="checkbox" id="opt-low-conf">'
-        "<span>Include low-confidence ASR findings</span>"
-        "</label>"
+        '<label class="field-label" for="opt-skip-doc">Skip documents</label>'
+        '<input type="text" id="opt-skip-doc" class="text-input text-input-mono" '
+        'placeholder="cover.xhtml, toc.xhtml">'
         "</div>\n"
         "</div>\n"
         "</details>\n"
-        '<div class="inline-alert alert-err hidden" id="form-error" role="alert"></div>\n'
-        '<div class="action-row">\n'
-        '<button type="button" class="btn-primary" id="run-btn" disabled>'
-        "Build Read-Along EPUB</button>\n"
-        '<span class="field-help" id="run-hint"></span>\n'
+        "</section>\n"
+        "</div>\n"
+        '<div class="rail-footer">\n'
+        '<div class="inline-alert hidden" id="form-error" role="alert"></div>\n'
+        '<button type="button" class="cta-btn" id="run-btn" disabled>'
+        '<span id="run-btn-label">Build Read-Along EPUB</span>'
+        '<kbd class="cta-kbd">Ctrl+\u21b5</kbd>'
+        "</button>\n"
+        '<div class="rail-caption">'
+        "<span>Booyaka101 \u00b7 100% local, zero upload</span>"
+        '<span class="rail-status-hint" id="run-hint"></span>'
+        "</div>\n"
+        "</div>\n"
+        "</aside>\n"
+        '<main class="studio-stage" aria-label="Studio stage">\n'
+        '<section id="stage-idle" class="stage-view stage-dots">\n'
+        '<div class="idle-wrap">\n'
+        '<div class="idle-hero">\n'
+        '<div class="idle-eyebrow">Local Audiobook Production Instrument</div>\n'
+        '<h2 id="idle-headline">Turn any audiobook and ebook into a Read-Along EPUB 3.</h2>\n'
+        '<p id="idle-subcopy">'
+        "Drop a DRM-free EPUB and matching narration on the left. Whisper alignment, SMIL "
+        "packaging, and interactive proofing run directly on your machine.</p>\n"
+        "</div>\n"
+        '<div class="pipe-strip" aria-label="Pipeline stages">\n'
+        '<div class="pipe-node"><span class="pipe-num">01</span>'
+        '<span class="pipe-name">Probe</span>'
+        '<span class="pipe-desc">EPUB &amp; audio</span></div>\n'
+        '<div class="pipe-node"><span class="pipe-num">02</span>'
+        '<span class="pipe-name">Transcribe</span>'
+        '<span class="pipe-desc">Whisper ASR</span></div>\n'
+        '<div class="pipe-node"><span class="pipe-num">03</span>'
+        '<span class="pipe-name">Align</span>'
+        '<span class="pipe-desc">Token DP</span></div>\n'
+        '<div class="pipe-node"><span class="pipe-num">04</span>'
+        '<span class="pipe-name" id="idle-step4-name">Package</span>'
+        '<span class="pipe-desc" id="idle-step4-desc">SMIL + Proof</span></div>\n'
+        "</div>\n"
+        '<div class="spec-table" aria-label="Studio specifications">\n'
+        '<div class="spec-cell"><span class="spec-k">EPUB 3.3 + SMIL</span>'
+        '<span class="spec-v">epubcheck clean</span></div>\n'
+        '<div class="spec-cell"><span class="spec-k">GPU Accelerated</span>'
+        '<span class="spec-v">CUDA / Apple MLX / CPU</span></div>\n'
+        '<div class="spec-cell"><span class="spec-k">Zero Upload</span>'
+        '<span class="spec-v">Everything runs on your machine</span></div>\n'
+        "</div>\n"
         "</div>\n"
         "</section>\n"
-        '<section class="card hidden" id="job-card" aria-label="Execution progress and results">\n'
-        '<div class="job-head">\n'
-        '<div class="job-head-left">'
-        '<h2 class="card-title">03 \u00b7 EXECUTION</h2>'
-        '<span class="pill" id="job-status-pill"><span class="pill-dot"></span>Queued</span>'
+        '<section id="stage-running" class="stage-view stage-running hidden" '
+        'aria-label="Job progress">\n'
+        '<div class="run-wrap">\n'
+        '<div class="run-header">\n'
+        '<div class="run-title-row"><span class="pulse-dot"></span>'
+        '<h2 class="run-title" id="run-title">Building Read-Along EPUB</h2></div>\n'
+        '<span class="run-elapsed" id="run-elapsed">0.0s</span>\n'
         "</div>\n"
-        '<span class="job-meta" id="job-meta"></span>\n'
+        '<div class="live-pipeline">\n'
+        '<div class="live-step" id="live-step-1" data-state="active">'
+        '<span class="step-ind" id="live-ind-1"></span>'
+        '<span class="step-label"><span class="step-idx">01</span>'
+        '<span class="step-name">Probe</span></span>'
+        '<span class="step-snippet" id="live-snip-1">Starting...</span></div>\n'
+        '<div class="live-step" id="live-step-2" data-state="pending">'
+        '<span class="step-ind" id="live-ind-2"></span>'
+        '<span class="step-label"><span class="step-idx">02</span>'
+        '<span class="step-name">Transcribe</span></span>'
+        '<span class="step-snippet" id="live-snip-2">Queued</span></div>\n'
+        '<div class="live-step" id="live-step-3" data-state="pending">'
+        '<span class="step-ind" id="live-ind-3"></span>'
+        '<span class="step-label"><span class="step-idx">03</span>'
+        '<span class="step-name">Align</span></span>'
+        '<span class="step-snippet" id="live-snip-3">Queued</span></div>\n'
+        '<div class="live-step" id="live-step-4" data-state="pending">'
+        '<span class="step-ind" id="live-ind-4"></span>'
+        '<span class="step-label"><span class="step-idx">04</span>'
+        '<span class="step-name" id="live-step4-name">Package</span></span>'
+        '<span class="step-snippet" id="live-snip-4">Queued</span></div>\n'
         "</div>\n"
-        '<div class="status-callout" id="job-callout">Queued for local execution.</div>\n'
-        '<pre class="log-box" id="job-log"></pre>\n'
-        '<div class="inline-alert hidden" id="job-alert" role="alert"></div>\n'
-        '<div id="result-panel" class="hidden">\n'
-        '<div class="metric-bar" id="result-metrics" aria-label="Execution metrics"></div>\n'
+        '<details class="console-drawer">\n'
+        "<summary><span>Live Console Output</span><span>Toggle</span></summary>\n"
+        '<pre class="log-box" id="run-log"></pre>\n'
+        "</details>\n"
+        "</div>\n"
+        "</section>\n"
+        '<section id="stage-completed" class="stage-view hidden" aria-label="Completed output">\n'
+        '<div class="result-bar">\n'
+        '<div class="result-left">\n'
+        '<span class="status-pill status-ok" id="result-status">'
+        '<span class="pill-dot"></span>Complete</span>\n'
+        '<div class="metric-ledger" id="result-metrics" aria-label="Execution metrics"></div>\n'
+        "</div>\n"
         '<div class="result-actions" id="result-actions"></div>\n'
+        "</div>\n"
+        '<div class="completed-warning hidden" id="completed-warning" role="alert"></div>\n'
+        '<div class="completed-log-drawer hidden" id="completed-log-drawer">'
+        '<pre class="log-box" id="completed-log"></pre></div>\n'
+        '<iframe id="workbench-frame" class="workbench-frame hidden" '
+        'title="Proofing and Read-Along Workbench"></iframe>\n'
+        '<div id="no-proof-wrap" class="stage-view stage-dots hidden">\n'
+        '<div class="artifact-card">\n'
+        '<div class="artifact-card-head"><h3>Output Artifacts</h3>'
+        '<span class="field-hint">Built locally</span></div>\n'
+        '<div class="artifact-list" id="artifact-list"></div>\n'
+        '<div class="artifact-tip" id="artifact-tip"></div>\n'
+        "</div>\n"
+        "</div>\n"
+        "</section>\n"
+        '<section id="stage-failed" class="stage-view stage-failed hidden" '
+        'aria-label="Execution error">\n'
+        '<div class="failed-wrap">\n'
+        '<div class="failed-banner" role="alert">\n'
+        '<span class="failed-title">Execution Failed</span>\n'
+        '<span class="failed-msg" id="failed-msg"></span>\n'
+        "</div>\n"
+        '<details class="console-drawer" open>\n'
+        "<summary><span>Console Output</span><span>Toggle</span></summary>\n"
+        '<pre class="log-box" id="failed-log"></pre>\n'
+        "</details>\n"
         "</div>\n"
         "</section>\n"
         "</main>\n"
-        '<footer class="studio-footer">'
-        "<span>Booyaka101 \u00b7 Local-first, zero upload</span>"
-        f"<span>readalign v{html.escape(__version__)}</span>"
-        "</footer>\n"
+        "</div>\n"
+        "</div>\n"
+        '<div class="drawer-scrim hidden" id="env-scrim"></div>\n'
+        '<aside id="doctor-panel" class="env-drawer" aria-label="Environment diagnostics" '
+        'aria-hidden="true">\n'
+        '<div class="drawer-head">'
+        "<h2>Environment Diagnostics</h2>"
+        '<div class="drawer-actions">'
+        '<button type="button" class="bar-btn" id="doctor-refresh">Re-check</button>'
+        '<button type="button" class="icon-btn" id="doctor-close" '
+        'aria-label="Close environment drawer">\u00d7</button>'
+        "</div></div>\n"
+        '<div class="drawer-summary">'
+        '<div class="drawer-stat"><span class="drawer-stat-k">Accelerator</span>'
+        f'<span class="drawer-stat-v">{html.escape(accel_full_label)}</span></div>'
+        '<div class="drawer-stat"><span class="drawer-stat-k">FFmpeg</span>'
+        f'<span class="drawer-stat-v">{html.escape(ffmpeg_label)}</span></div>'
+        "</div>\n"
+        '<div class="drawer-body">'
+        f'<pre class="doctor-pre" id="doctor-pre">{html.escape(doctor_text)}</pre>'
+        "</div>\n"
+        "</aside>\n"
         '<script id="studio-config" type="application/json">'
         f"{_json_for_script(config_payload)}</script>\n"
         f"<script>{_STUDIO_JS}</script>\n"

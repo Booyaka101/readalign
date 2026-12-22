@@ -396,20 +396,60 @@ class TestLiveStudioServer:
         assert "#111110" in html_text
         assert "#c24d2c" in html_text
         assert "#e06c47" in html_text
+        assert "accent-color: var(--accent)" in html_text
         assert "#0f172a" not in html_text.lower()
         assert "#1e293b" not in html_text.lower()
         assert "booyaka:theme" in html_text
-        assert 'class="brand-mark"' in html_text
-        assert "01 \u00b7 INPUTS" in html_text
-        assert "02 \u00b7 CONFIGURATION" in html_text
-        assert "03 \u00b7 EXECUTION" in html_text
-        assert "Booyaka101 \u00b7 Local-first, zero upload" in html_text
+        assert "postMessage" in html_text
+        assert '<svg class="brand-mark"' in html_text
+        assert "01 / SOURCE" in html_text
+        assert "02 / ENGINE" in html_text
+        assert "03 / ADVANCED" in html_text
+        assert "Booyaka101 \u00b7 100% local, zero upload" in html_text
+        assert 'class="sw-track"' in html_text
+        assert 'id="workbench-frame"' in html_text
+        assert "embed=1" in html_text
         assert "https://" not in html_text
         assert "http://" not in html_text
         assert "\u2014" not in html_text
         assert studio_server.session_token in html_text
+        assert "CUDA \u00b7 1 GPU" in html_text
         assert "CUDA GPU ready" in html_text
-        assert "ffmpeg ok" in html_text
+        assert "FFMPEG OK" in html_text
+
+    def test_api_sample_endpoint_available_and_missing(
+        self, studio_server: webui.StudioServer, tmp_path: Path
+    ) -> None:
+        # Bundled examples/aesop sample is detected in checkout
+        status, _, body = _http_request(
+            studio_server.bound_host, studio_server.bound_port, "GET", "/api/sample"
+        )
+        assert status == 200
+        data = json.loads(body.decode("utf-8"))
+        assert data["available"] is True
+        assert Path(data["epub"]).is_file()
+        assert Path(data["audio"]).is_file()
+
+        # Missing sample dir reports available=False cleanly
+        empty_srv = webui.create_studio_server(
+            host="127.0.0.1",
+            port=0,
+            workspace_dir=str(tmp_path / "studio-nosample"),
+            doctor_fn=_fake_doctor,
+            sample_dir=str(tmp_path / "does-not-exist"),
+        )
+        t = threading.Thread(target=empty_srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            st2, _, b2 = _http_request(
+                empty_srv.bound_host, empty_srv.bound_port, "GET", "/api/sample"
+            )
+            assert st2 == 200
+            assert json.loads(b2.decode("utf-8")) == {"available": False}
+        finally:
+            empty_srv.shutdown()
+            empty_srv.server_close()
+            t.join(timeout=2)
 
     def test_api_doctor_endpoint(self, studio_server: webui.StudioServer) -> None:
         status, _, body = _http_request(
@@ -544,6 +584,7 @@ class TestLiveStudioServer:
                 "model": "tiny.en",
                 "granularity": "word",
                 "preset": "apple-books",
+                "aligner": "qwen3",
                 "proof_report": True,
             }
         ).encode("utf-8")

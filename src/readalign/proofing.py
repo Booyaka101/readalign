@@ -1103,6 +1103,21 @@ def _collect_report_issues(
     return _assign_issue_ids(issues, prefix="F")
 
 
+_BOOYAKA_EMBLEM_SVG = (
+    '<svg class="brand-mark" width="16" height="16" viewBox="0 0 16 16" fill="none" '
+    'aria-hidden="true">'
+    '<rect x="0.75" y="0.75" width="14.5" height="14.5" rx="2" stroke="currentColor" '
+    'stroke-width="1.25"/>'
+    '<rect x="3" y="3" width="5.5" height="5.5" rx="0.75" fill="var(--accent)"/>'
+    '<line x1="10.25" y1="3.5" x2="13" y2="3.5" stroke="currentColor" stroke-width="1.25" '
+    'stroke-linecap="square"/>'
+    '<line x1="10.25" y1="6.5" x2="13" y2="6.5" stroke="currentColor" stroke-width="1.25" '
+    'stroke-linecap="square"/>'
+    '<line x1="3" y1="11.5" x2="13" y2="11.5" stroke="currentColor" stroke-width="1.25" '
+    'stroke-linecap="square"/>'
+    "</svg>"
+)
+
 _CSS = """
 :root {
   --bg: #f6f5f0;
@@ -1133,11 +1148,14 @@ _CSS = """
   --pause: #5c5a54;
   --pause-soft: #eeece5;
   --pause-ink: #383632;
+  --switch-off: #d3d0c5;
+  --switch-thumb: #ffffff;
   --radius-sm: 4px;
   --radius: 6px;
   --font-ui: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
   --font-prose: ui-serif, Georgia, "Iowan Old Style", Cambria, serif;
   --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  accent-color: var(--accent);
 }
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
@@ -1169,6 +1187,8 @@ _CSS = """
     --pause: #9a968c;
     --pause-soft: #22221f;
     --pause-ink: #d5d2ca;
+    --switch-off: #35342f;
+    --switch-thumb: #efede8;
   }
 }
 html[data-theme="dark"] {
@@ -1200,6 +1220,8 @@ html[data-theme="dark"] {
   --pause: #9a968c;
   --pause-soft: #22221f;
   --pause-ink: #d5d2ca;
+  --switch-off: #35342f;
+  --switch-thumb: #efede8;
 }
 * { box-sizing: border-box; }
 html {
@@ -1243,10 +1265,10 @@ button, input, select { font: inherit; color: inherit; }
   flex-wrap: wrap;
 }
 .brand-mark {
-  display: inline-block;
-  width: 6px;
-  height: 6px;
-  background: var(--accent);
+  display: block;
+  width: 16px;
+  height: 16px;
+  color: var(--ink);
   flex-shrink: 0;
 }
 .title-group h1 {
@@ -1485,15 +1507,60 @@ button, input, select { font: inherit; color: inherit; }
 .toggle-chip {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: 7px;
   font-size: 0.79rem;
   color: var(--ink-2);
-  padding: 3px 8px;
+  padding: 3px 9px 3px 7px;
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
   background: var(--surface);
   cursor: pointer;
   user-select: none;
+}
+.toggle-chip:hover { border-color: var(--border-strong); color: var(--ink); }
+.sw-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+.sw-input {
+  position: absolute;
+  opacity: 0;
+  width: 28px;
+  height: 16px;
+  margin: 0;
+  cursor: pointer;
+}
+.sw-track {
+  width: 28px;
+  height: 16px;
+  border-radius: 999px;
+  background: var(--switch-off);
+  border: 1px solid var(--border-strong);
+  position: relative;
+  transition: background 0.14s ease, border-color 0.14s ease;
+}
+.sw-thumb {
+  position: absolute;
+  top: 1px;
+  left: 1px;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: var(--switch-thumb);
+  transition: transform 0.14s cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+.sw-input:checked + .sw-track {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+.sw-input:checked + .sw-track .sw-thumb {
+  transform: translateX(12px);
+}
+.sw-input:focus-visible + .sw-track {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 .doc-select, .rate-select, .track-select {
   border: 1px solid var(--border);
@@ -1973,6 +2040,35 @@ kbd {
   color: var(--ink);
 }
 .hidden { display: none !important; }
+html[data-embed="1"] { scroll-padding-top: 86px; }
+html[data-embed="1"] .title-group,
+html[data-embed="1"] [data-action="toggle-theme"],
+html[data-embed="1"] .workbench-footer {
+  display: none !important;
+}
+html[data-embed="1"] .header-inner,
+html[data-embed="1"] .workspace,
+html[data-embed="1"] .transport-inner {
+  max-width: none;
+  padding-left: 16px;
+  padding-right: 16px;
+}
+html[data-embed="1"] .header-inner { padding-top: 8px; }
+html[data-embed="1"] .header-row { padding-bottom: 8px; }
+html[data-embed="1"] .header-controls {
+  flex: 1;
+  justify-content: space-between;
+}
+html[data-embed="1"] .header-right-tools {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.header-right-tools {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
 @media (max-width: 720px) {
   .issue { grid-template-columns: 1fr; }
   .ra-row { grid-template-columns: 1fr; gap: 4px; }
@@ -1985,6 +2081,12 @@ _JS = """
   var PRE_ROLL = 0.6;
   var POST_ROLL = 0.6;
   var MIN_CLIP_SEC = 1.2;
+
+  try {
+    if (new URLSearchParams(window.location.search).get("embed") === "1") {
+      document.documentElement.dataset.embed = "1";
+    }
+  } catch (e) {}
 
   var dataEl = document.getElementById("readalign-data");
   var DATA = { meta: {}, tracks: [], issues: [], sentences: [], kindColors: {} };
@@ -2046,6 +2148,15 @@ _JS = """
       syncThemeLabel();
     });
   }
+  window.addEventListener("message", function (ev) {
+    if (ev.origin !== window.location.origin) { return; }
+    var msg = ev.data;
+    if (!msg || msg.type !== "booyaka:theme") { return; }
+    if (msg.theme === "dark" || msg.theme === "light") {
+      document.documentElement.dataset.theme = msg.theme;
+      syncThemeLabel();
+    }
+  });
 
   // Clock formatting (H:MM:SS.mmm)
   function formatClock(seconds) {
@@ -3157,8 +3268,11 @@ def build_proof_html(
     low_asr_checked = " checked" if low_asr_total > 0 else ""
     low_asr_toggle_html = (
         f'<label class="toggle-chip{low_asr_hidden}">'
-        f'<input type="checkbox" id="hide-low-asr"{low_asr_checked}> '
-        f"Hide low-ASR noise ({low_asr_total})</label>"
+        '<span class="sw-wrap">'
+        f'<input type="checkbox" class="sw-input" id="hide-low-asr"{low_asr_checked}>'
+        '<span class="sw-track" aria-hidden="true"><span class="sw-thumb"></span></span>'
+        "</span>"
+        f"<span>Hide low-ASR noise ({low_asr_total})</span></label>"
     )
 
     multi_track = len(safe_sources) > 1 or len(track_names) > 1
@@ -3363,7 +3477,7 @@ def build_proof_html(
         '<div class="header-row">\n'
         '<div class="title-group">'
         '<div class="brand-row">'
-        '<span class="brand-mark" aria-hidden="true"></span>'
+        f"{_BOOYAKA_EMBLEM_SVG}"
         f"<h1>{html.escape(page_title)}</h1>"
         f'<span class="brand-ver">v{html.escape(__version__)}</span>'
         f'<span class="{sync_pill_cls}">'
@@ -3378,6 +3492,7 @@ def build_proof_html(
         f'aria-selected="{"true" if default_tab == "readalong" else "false"}" '
         f'data-tab="readalong">Read-Along ({len(client_sentences)})</button>'
         "</div>\n"
+        '<div class="header-right-tools">\n'
         '<div class="export-wrap">'
         '<button type="button" class="hdr-btn" data-action="toggle-export">'
         'Export Pickups <span class="count-pill" id="export-pickup-badge">0</span></button>'
@@ -3393,6 +3508,7 @@ def build_proof_html(
         'title="Keyboard shortcuts (?)">?</button>\n'
         '<button type="button" class="hdr-btn" data-action="toggle-theme" '
         'title="Switch light/dark theme">Dark</button>\n'
+        "</div>\n"
         "</div>\n"
         "</div>\n"
         '<div class="metric-bar" aria-label="Summary metrics">\n'
@@ -3440,7 +3556,11 @@ def build_proof_html(
         '<div class="toolbar">'
         '<div id="ra-chapters" class="ra-chapters"></div>'
         '<label class="toggle-chip">'
-        '<input type="checkbox" id="ra-autoscroll" checked> Auto-scroll</label>'
+        '<span class="sw-wrap">'
+        '<input type="checkbox" class="sw-input" id="ra-autoscroll" checked>'
+        '<span class="sw-track" aria-hidden="true"><span class="sw-thumb"></span></span>'
+        "</span>"
+        "<span>Auto-scroll</span></label>"
         "</div>\n"
         '<div id="readalong-list"></div>\n'
         "</section>\n"
