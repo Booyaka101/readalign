@@ -52,6 +52,13 @@ _TERMINATOR = re.compile(r"[.!?…\u3002\uff01\uff1f\u061f\u06d4\u0964\u0965]")
 _CLOSERS = "\"')]}’”»›*\u300d\u300f\u3011\u300b\uff09\u3009\uff3d\uff5d"  # noqa: RUF001
 _OPENERS = "\"'([{‘“«‹—–-\u300c\u300e\u3010\u300a\uff08\u00bf\u00a1"  # noqa: RUF001
 _WORD_BEFORE = re.compile(r"([\w.]+)$", re.UNICODE)
+_WORD_AFTER = re.compile(r"^\s+([^\W\d_]+)", re.UNICODE)
+_DE_ORDINAL_FOLLOW = frozenset({
+    "januar", "jänner", "februar", "märz", "maerz", "april", "mai", "juni",
+    "juli", "august", "september", "oktober", "november", "dezember",
+    "jan", "feb", "mär", "apr", "jun", "jul", "aug", "sep", "sept", "okt", "nov", "dez",
+    "jahrhundert", "quartal", "halbjahr",
+})
 
 
 def _base_language(language: str | None) -> str | None:
@@ -71,6 +78,23 @@ def _is_abbreviation(text: str, position: int, language: str | None = None) -> b
         return True
     # A single letter followed by a period is an initial ("J. Smith"), not a sentence end.
     return len(word) == 1 and word.isalpha()
+
+
+def _is_german_ordinal_date(text: str, position: int) -> bool:
+    before = _WORD_BEFORE.search(text[:position])
+    if not before:
+        return False
+    token = before[1]
+    if not token.isdigit() or len(token) > 2:
+        return False
+    number = int(token)
+    if number < 1 or number > 31:
+        return False
+    after = _WORD_AFTER.match(text[position + 1:])
+    if not after:
+        return False
+    word = after[1]
+    return word[0].isupper() and word.casefold() in _DE_ORDINAL_FOLLOW
 
 
 def split_sentences(text: str, *, language: str | None = None) -> list[tuple[int, int]]:
@@ -94,7 +118,10 @@ def split_sentences(text: str, *, language: str | None = None) -> list[tuple[int
         if not _TERMINATOR.match(char):
             position += 1
             continue
-        if char == "." and _is_abbreviation(text, position, lang):
+        if char == "." and (
+            _is_abbreviation(text, position, lang)
+            or (lang == "de" and _is_german_ordinal_date(text, position))
+        ):
             position += 1
             continue
         end = position + 1

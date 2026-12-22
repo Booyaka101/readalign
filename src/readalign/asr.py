@@ -84,7 +84,7 @@ def _import_mlx_whisper():
     except ImportError as exc:
         raise DependencyError(
             "mlx-whisper is not installed. Install it with 'pip install mlx-whisper' "
-            "on Apple Silicon, or use --backend faster-whisper."
+            "on Apple Silicon, or use --asr-backend faster-whisper."
         ) from exc
     return mlx_whisper
 
@@ -363,6 +363,11 @@ def transcribe_tracks(
         resolved_device, compute_type = pick_device(device)
         can_fall_back = resolved_device == "cuda" and device != "cuda"
         effective_batch_size = batch_size
+    batched_fallback: str | None = None
+    if resolved_backend == "faster-whisper" and not vad and effective_batch_size > 1:
+        batched_fallback = "batched Whisper requires VAD (--no-vad disables VAD)"
+        log(f"  warning: {batched_fallback}; falling back to batch_size=1.")
+        effective_batch_size = 1
     settings = _Settings(
         model_name, language, vad, beam_size, window_seconds,
         backend=resolved_backend, batch_size=effective_batch_size,
@@ -374,6 +379,8 @@ def transcribe_tracks(
         "backend": resolved_backend, "batch_size": effective_batch_size,
         "cached_tracks": 0, "language": language,
     }
+    if batched_fallback is not None:
+        info["batched_fallback"] = batched_fallback
     started = time.monotonic()
     audio_total = sum(track.duration for track in tracks) or 1.0
     done = 0.0

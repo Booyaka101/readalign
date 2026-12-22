@@ -160,3 +160,69 @@ def test_tokenize_words_tracks_origins_for_multilingual_tokens(monkeypatch):
     tokens, origins = tokenize_words(["你好", "第12章"], language="zh")
     assert tokens == ["你", "好", "第", "12", "章"]
     assert origins == [0, 0, 1, 1, 1]
+
+
+def test_split_raw_words_splits_cjk_and_keeps_latin_and_hangul():
+    from readalign.textnorm import split_raw_words
+
+    assert split_raw_words("Hello world.", language="en") == ["Hello", "world."]
+    assert split_raw_words("안녕 하세요", language="ko") == ["안녕", "하세요"]
+    assert split_raw_words("吾輩は猫である。", language="ja") == [
+        "吾", "輩", "は", "猫", "で", "あ", "る", "。",
+    ]
+    assert split_raw_words("第12章ABC", language="zh") == ["第", "12", "章", "ABC"]
+    assert split_raw_words("") == []
+
+
+def test_japanese_word_granularity_creates_multiple_word_spans(tmp_path):
+    from lxml import etree
+
+    from conftest import build_epub, make_tracks, speak
+    from readalign.align import align
+    from readalign.epub import load_epub
+    from readalign.smil import SMIL_NS, annotate_word_spans, build_smil
+
+    epub_path = build_epub(
+        str(tmp_path / "ja.epub"),
+        chapters=[("第一章", "<p>吾輩は猫である。名前はまだ無い。</p>")],
+    )
+    package = load_epub(epub_path, language="ja")
+    sentences = package.docs[0].sentences
+    assert len(sentences) == 2
+    assert sentences[0].text == "吾輩は猫である。"
+    assert len(sentences[0].words) == 8
+    assert sentences[1].text == "名前はまだ無い。"
+    assert len(sentences[1].words) == 8
+
+    tracks = make_tracks([20.0])
+    result = align(
+        sentences, speak(sentences, start=0.5), tracks, language="ja", log=lambda *_: None
+    )
+    word_ids = annotate_word_spans(package.docs[0].tree, result.timed)
+    assert len(word_ids["ra-1-1"]) == 8
+    assert word_ids["ra-1-1"][:3] == ["ra-1-1-w1", "ra-1-1-w2", "ra-1-1-w3"]
+    assert len(word_ids["ra-1-2"]) == 8
+
+    xml = build_smil(
+        "EPUB/chapter1.smil",
+        "EPUB/chapter1.xhtml",
+        result.timed,
+        {1: tracks[0]},
+        {1: tracks[0].href},
+        granularity="word",
+        word_ids_by_sentence=word_ids,
+    )
+    pars = list(etree.fromstring(xml).iter(f"{{{SMIL_NS}}}par"))
+    assert len(pars) == 16
+
+
+def test_german_ordinal_dates_do_not_split_mid_sentence():
+    text = "Er kam am 1. Mai nach Berlin. Am 3. Oktober war Feiertag."
+    assert _sentences(text, language="de") == [
+        "Er kam am 1. Mai nach Berlin.",
+        "Am 3. Oktober war Feiertag.",
+    ]
+    assert _sentences("Das war im Jahr 1984. Danach ging er.", language="de") == [
+        "Das war im Jahr 1984.",
+        "Danach ging er.",
+    ]

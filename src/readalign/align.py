@@ -78,6 +78,8 @@ class AlignmentResult:
     matched_tokens: int = 0
     book_tokens: int = 0
     asr_tokens: int = 0
+    warnings: list[str] = field(default_factory=list)
+    token_pairs: list[tuple[int, int]] = field(default_factory=list)
 
 
 def _unique_ngram_anchors(
@@ -323,7 +325,7 @@ def load_chapter_map(path: str) -> list[dict]:
 
 def _match_chapter_rule(
     doc_index: int, doc_hrefs: dict[int, str] | None, chapter_map: list[dict]
-) -> dict | None:
+) -> tuple[int, dict] | None:
     href = doc_hrefs.get(doc_index) if doc_hrefs else None
     candidates: tuple[str, ...] = ()
     if href:
@@ -334,13 +336,13 @@ def _match_chapter_rule(
             decoded.casefold(),
             posixpath.basename(decoded).casefold(),
         )
-    for rule in chapter_map:
+    for rule_index, rule in enumerate(chapter_map):
         if "doc_index" in rule and rule["doc_index"] == doc_index:
-            return rule
+            return rule_index, rule
         if "document" in rule and candidates:
             pattern = rule["document"].replace("\\", "/").casefold()
             if any(fnmatch.fnmatchcase(candidate, pattern) for candidate in candidates):
-                return rule
+                return rule_index, rule
     return None
 
 
@@ -401,7 +403,7 @@ def _align_subset(
     *,
     language: str | None = None,
     log=print,
-) -> tuple[list[TimedSentence | None], list[dict], int, int, int, int, int]:
+) -> tuple[list[TimedSentence | None], list[dict], int, int, int, int, int, list[tuple[int, int]]]:
     book_tokens: list[str] = []
     book_raw: list[str] = []
     sentence_spans: list[tuple[int, int]] = []
@@ -421,7 +423,7 @@ def _align_subset(
     log(f"  aligning {len(book_tokens)} book tokens against {len(asr_tokens)} spoken tokens")
     pairs, unaligned = align_tokens(book_tokens, asr_tokens)
     if not pairs:
-        return [None] * len(sentences), [], 0, len(book_tokens), len(asr_tokens), 0, -1
+        return [None] * len(sentences), [], 0, len(book_tokens), len(asr_tokens), 0, -1, []
 
     mapping = [-1] * len(book_tokens)
     for book_position, asr_position in pairs:
@@ -499,6 +501,7 @@ def _align_subset(
         len(asr_tokens),
         trimmed_head,
         trimmed_tail,
+        pairs,
     )
 
 
@@ -522,23 +525,29 @@ def _align_with_chapter_map(
     pinned_runs: list[tuple[float, float, list[AudioTrack], list[int], list[int]]] = []
     pinned_windows: list[tuple[float, float]] = []
     unmapped_docs: list[int] = []
+    matched_rules: set[int] = set()
+    warnings: list[str] = []
     prev_win_start: float | None = None
 
     for doc_index in doc_order:
         label = doc_hrefs.get(doc_index, f"doc {doc_index}") if doc_hrefs else f"doc {doc_index}"
-        rule = _match_chapter_rule(doc_index, doc_hrefs, chapter_map)
-        if rule is None:
+        hit = _match_chapter_rule(doc_index, doc_hrefs, chapter_map)
+        if hit is None:
             unmapped_docs.append(doc_index)
             continue
+        rule_index, rule = hit
+        matched_rules.add(rule_index)
         if rule.get("skip"):
             log(f"  skipping {label} per chapter map")
             continue
         win_start, win_end, win_tracks = _resolve_track_window(rule, tracks)
         if prev_win_start is not None and win_start < prev_win_start - 0.01:
-            log(
-                f"  warning: chapter map pins {label} to {win_start:.2f}s, "
+            msg = (
+                f"chapter map pins {label} to {win_start:.2f}s, "
                 f"earlier than the previous pinned document ({prev_win_start:.2f}s)"
             )
+            warnings.append(msg)
+            log(f"  warning: {msg}")
         prev_win_start = win_start
         pinned_windows.append((win_start, win_end))
         if (
@@ -552,6 +561,17 @@ def _align_with_chapter_map(
             pinned_runs.append(
                 (win_start, win_end, win_tracks, [doc_index], list(by_doc[doc_index]))
             )
+
+    for rule_index, rule in enumerate(chapter_map):
+        if rule_index not in matched_rules:
+            target = (
+                f"document '{rule['document']}'"
+                if "document" in rule
+                else f"doc_index={rule['doc_index']}"
+            )
+            msg = f"chapter map rule {rule_index} ({target}) matched no document"
+            warnings.append(msg)
+            log(f"  warning: {msg}")
 
     timed: list[TimedSentence | None] = [None] * len(sentences)
     unaligned_regions: list[dict] = []
@@ -572,7 +592,7 @@ def _align_with_chapter_map(
                 f"[{win_start:.2f}, {win_end:.2f}] for {labels}"
             )
             continue
-        sub_timed, sub_unaligned, sub_matched, sub_book, sub_asr, _, _ = _align_subset(
+        sub_timed, sub_unaligned, sub_matched, sub_book, sub_asr, _, _, _ = _align_subset(
             sub_sentences, win_words, win_tracks, language=language, log=log
         )
         book_total += sub_book
@@ -601,7 +621,7 @@ def _align_with_chapter_map(
         else:
             positions = [pos for idx in unmapped_docs for pos in by_doc[idx]]
             sub_sentences = [sentences[pos] for pos in positions]
-            sub_timed, sub_unaligned, sub_matched, sub_book, sub_asr, _, _ = _align_subset(
+            sub_timed, sub_unaligned, sub_matched, sub_book, sub_asr, _, _, _ = _align_subset(
                 sub_sentences, remaining_words, tracks, language=language, log=log
             )
             book_total += sub_book
@@ -647,7 +667,22 @@ def _align_with_chapter_map(
             "same work, and is --language correct?"
         )
 
-    enforce_monotonic(timed, tracks)
+    out_of_order = False
+    prev_doc_start: float | None = None
+    for doc_index in doc_order:
+        doc_entries = [timed[pos] for pos in by_doc[doc_index] if timed[pos] is not None]
+        if not doc_entries:
+            continue
+        if prev_doc_start is not None and doc_entries[0].start < prev_doc_start - 0.01:
+            out_of_order = True
+            break
+        prev_doc_start = doc_entries[0].start
+
+    if out_of_order:
+        for doc_index in doc_order:
+            enforce_monotonic([timed[pos] for pos in by_doc[doc_index]], tracks)
+    else:
+        enforce_monotonic(timed, tracks)
     return AlignmentResult(
         timed=[entry for entry in timed if entry is not None],
         skipped=[sentence for index, sentence in enumerate(sentences) if timed[index] is None],
@@ -655,6 +690,7 @@ def _align_with_chapter_map(
         matched_tokens=matched_total,
         book_tokens=book_total,
         asr_tokens=asr_total,
+        warnings=warnings,
     )
 
 
@@ -689,6 +725,7 @@ def align(
         asr_tokens,
         trimmed_head,
         trimmed_tail,
+        token_pairs,
     ) = _align_subset(sentences, words, tracks, language=language, log=log)
     if matched_tokens == 0:
         raise AlignmentError(
@@ -707,6 +744,7 @@ def align(
         matched_tokens=matched_tokens,
         book_tokens=book_tokens,
         asr_tokens=asr_tokens,
+        token_pairs=token_pairs,
     )
 
 
