@@ -24,17 +24,33 @@ jobs:
           - os: windows-latest
             python: "3.11"
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python }}
           cache: pip
+      - name: Cache static ffmpeg (Linux)
+        if: runner.os == 'Linux'
+        uses: actions/cache@v6
+        with:
+          path: ~/.local/ffmpeg-static
+          key: ffmpeg-static-linux64-v1
       - name: Install ffmpeg (Linux)
         if: runner.os == 'Linux'
         timeout-minutes: 5
         run: |
-          sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 update
-          sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y --no-install-recommends ffmpeg
+          mkdir -p "$HOME/.local/ffmpeg-static"
+          if [ ! -x "$HOME/.local/ffmpeg-static/ffmpeg" ] || [ ! -x "$HOME/.local/ffmpeg-static/ffprobe" ]; then
+            curl -fsSL --retry 3 --retry-delay 5 \
+              "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz" \
+              -o /tmp/ffmpeg.tar.xz
+            tar -xJf /tmp/ffmpeg.tar.xz -C "$HOME/.local/ffmpeg-static" \
+              --strip-components=2 --wildcards '*/bin/ffmpeg' '*/bin/ffprobe'
+            rm -f /tmp/ffmpeg.tar.xz
+          fi
+          echo "$HOME/.local/ffmpeg-static" >> "$GITHUB_PATH"
+          "$HOME/.local/ffmpeg-static/ffmpeg" -version | head -n 1
+          "$HOME/.local/ffmpeg-static/ffprobe" -version | head -n 1
       - name: Install ffmpeg (Windows)
         if: runner.os == 'Windows'
         timeout-minutes: 5
@@ -48,8 +64,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.11"
       - run: pip install build twine
