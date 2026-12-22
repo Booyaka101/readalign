@@ -6,6 +6,7 @@ import argparse
 import contextlib
 import json
 import os
+import sys
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -17,20 +18,25 @@ LogCallback = Callable[..., object]
 class _LogWriter:
     """Line-buffered writable adapter that forwards print output to a callback."""
 
-    def __init__(self, log: LogCallback) -> None:
+    def __init__(self, log: LogCallback, real_stdout) -> None:
         self._log = log
+        self._real_stdout = real_stdout
         self._buffer = ""
+
+    def _emit(self, line: str) -> None:
+        with contextlib.redirect_stdout(self._real_stdout):
+            self._log(line)
 
     def write(self, data: str) -> int:
         self._buffer += data
         while "\n" in self._buffer:
             line, self._buffer = self._buffer.split("\n", 1)
-            self._log(line)
+            self._emit(line)
         return len(data)
 
     def flush(self) -> None:
         if self._buffer:
-            self._log(self._buffer)
+            self._emit(self._buffer)
             self._buffer = ""
 
 
@@ -44,6 +50,8 @@ class BuildOptions:
     report: str | None = None
     model: str = cli.DEFAULT_MODEL
     language: str | None = None
+    asr_backend: str = "auto"
+    batch_size: int = 1
     drift_threshold: float = cli.DEFAULT_DRIFT
     min_token_match: float = 0.0
     sidecars: bool = True
@@ -53,6 +61,13 @@ class BuildOptions:
     aligner: str | None = None
     granularity: str = "sentence"
     external_audio_base: str | None = None
+    highlight_color: str | None = None
+    highlight_css: str | None = None
+    accessibility_metadata: bool = False
+    preset: str | None = None
+    skip_doc: tuple[str, ...] | list[str] = ()
+    chapters: str | None = None
+    proof_report: str | bool | None = None
     device: str = "auto"
     beam_size: int = 5
     vad: bool = True
@@ -69,13 +84,8 @@ class BuildOptions:
 
     def to_namespace(self) -> argparse.Namespace:
         """Convert these options into the Namespace consumed by ``cli.run_build``."""
-        verify_arg: str | None
-        if self.verify is True:
-            verify_arg = "auto"
-        elif self.verify is False or self.verify is None:
-            verify_arg = None
-        else:
-            verify_arg = self.verify
+        verify_arg = "auto" if self.verify is True else (self.verify or None)
+        proof_arg = "auto" if self.proof_report is True else (self.proof_report or None)
 
         return argparse.Namespace(
             command="build",
@@ -85,6 +95,8 @@ class BuildOptions:
             report=self.report,
             model=self.model,
             language=self.language,
+            asr_backend=self.asr_backend,
+            batch_size=self.batch_size,
             drift_threshold=self.drift_threshold,
             min_token_match=self.min_token_match,
             sidecars=self.sidecars,
@@ -94,6 +106,13 @@ class BuildOptions:
             aligner=self.aligner,
             granularity=self.granularity,
             external_audio_base=self.external_audio_base,
+            highlight_color=self.highlight_color,
+            highlight_css=self.highlight_css,
+            accessibility_metadata=self.accessibility_metadata,
+            preset=self.preset,
+            skip_doc=list(self.skip_doc),
+            chapters=self.chapters,
+            proof_report=proof_arg,
             device=self.device,
             beam_size=self.beam_size,
             vad=self.vad,
@@ -141,8 +160,8 @@ def build_book(options: BuildOptions, *, log: LogCallback | None = None) -> Buil
     report_path = _resolve_report_path(out_path, options.report)
     args = options.to_namespace()
 
-    if log is not None and not options.quiet:
-        writer = _LogWriter(log)
+    if log is not None and log is not print and not options.quiet:
+        writer = _LogWriter(log, sys.stdout)
         with contextlib.redirect_stdout(writer):
             exit_code = int(cli.run_build(args))
         writer.flush()
@@ -159,6 +178,17 @@ def build_book(options: BuildOptions, *, log: LogCallback | None = None) -> Buil
     )
 
 
-def check_book(epub_path: str, *, probe_audio: bool = True) -> dict:
-    """Validate the media overlays in an EPUB by delegating to ``cli.check_epub``."""
-    return cli.check_epub(epub_path, probe_audio=probe_audio)
+def check_book(
+    epub_path: str,
+    *,
+    probe_audio: bool = True,
+    accessibility: bool = False,
+    preset: str | None = None,
+) -> dict:
+    """Validate media overlays (and optional a11y/preset checks) in an EPUB."""
+    return cli.check_epub_with_options(
+        epub_path,
+        probe_audio=probe_audio,
+        accessibility=accessibility,
+        preset=preset,
+    )

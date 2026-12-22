@@ -188,11 +188,13 @@ def _diff_sentence_issues(
     sent_words: list[Word],
     doc_label: str,
     track: AudioTrack,
+    *,
+    language: str | None = None,
 ) -> list[dict]:
     book_raw = entry.sentence.words
-    book_norm, book_origins = tokenize_words(book_raw)
+    book_norm, book_origins = tokenize_words(book_raw, language=language)
     asr_raw = [word.text for word in sent_words]
-    asr_norm, asr_origins = tokenize_words(asr_raw)
+    asr_norm, asr_origins = tokenize_words(asr_raw, language=language)
     if not book_norm and not asr_norm:
         return []
 
@@ -264,6 +266,7 @@ def analyze_narration(
     long_pause_seconds: float = 2.5,
     min_confidence: float = 0.75,
     doc_hrefs: dict[int, str] | None = None,
+    language: str | None = None,
 ) -> dict:
     """Compare aligned sentences and ASR words to classify narration discrepancies.
 
@@ -335,7 +338,9 @@ def analyze_narration(
             ordered_tracks, entry.start
         )
         issues.extend(
-            _diff_sentence_issues(entry, sent_words_map[idx], doc_name(entry.sentence), track)
+            _diff_sentence_issues(
+                entry, sent_words_map[idx], doc_name(entry.sentence), track, language=language
+            )
         )
 
     for idx, extras in gap_words_map.items():

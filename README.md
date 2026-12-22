@@ -61,7 +61,7 @@ Two minutes of audio is not worth spinning up a GPU for, hence `--device cpu`. R
 from that command, on a cold cache:
 
 ```
-readalign 1.1.0
+readalign 1.6.0
 reading examples/aesop/aesop-two-fables.epub
   2 content documents, 18 sentences
 preparing 1 audio file(s)
@@ -218,8 +218,10 @@ take precedence over this gate when more than one check fails.
 --epub PATH              the matching DRM-free EPUB (EPUB 2 is upgraded to EPUB 3 in memory)
 --out PATH               the EPUB to write
 --report PATH            JSON report path (default: readalign-report.json beside --out)
---model NAME             faster-whisper model (default: large-v3-turbo)
+--model NAME             ASR model name (default: large-v3-turbo)
 --language CODE          ISO code of the narration (default: detect)
+--asr-backend NAME       auto (default), faster-whisper, or mlx (Apple Silicon)
+--batch-size N           batch size for faster-whisper batched inference (default: 1)
 --drift-threshold SECS   exit 3 if any sentence drifts more than this (default: 2.5)
 --min-token-match N      exit 5 if matched book-token fraction is below N (0 to 1; default: 0)
 --sidecars/--no-sidecars write WebVTT and align.json next to the output (default: on)
@@ -232,6 +234,13 @@ take precedence over this gate when more than one check fails.
 --external-audio-base URL
                          host audio remotely under an http:// or https:// base URL instead
                          of embedding audio files inside the EPUB
+--highlight-color COLOR  custom CSS background color for the active read-along highlight
+--highlight-css PATH     path to a custom CSS file for media-overlay highlighting
+--accessibility-metadata add EPUB Accessibility 1.1 schema.org metadata
+--preset apple-books     apply Apple Books metadata and highlight defaults
+--skip-doc PATTERN       skip spine document matching href, filename, or glob (repeatable)
+--chapters PATH          JSON chapter map pinning documents to audio tracks or time windows
+--proof-report [PATH]    write an interactive HTML proofing report next to --out (or at PATH)
 --device auto|cuda|cpu   where to run the recogniser (default: auto)
 --beam-size N            whisper beam size (default: 5)
 --no-vad                 disable the voice-activity filter
@@ -320,7 +329,52 @@ Two opt-in forced-alignment backends can sharpen Whisper's sentence and word bou
 By default (`--granularity sentence`), each sentence gets one `<span id="...">` and one SMIL
 `<par>` node. Pass `--granularity word` to wrap individual words in nested `<span id="...-wN">`
 elements and emit word-level `<par>` timing nodes inside each sentence's `<seq>` using streaming
-SMIL serialization.
+SMIL serialization. Word-level sidecars include karaoke timestamps in WebVTT and per-word rows in
+`align.json`.
+
+### Multilingual support, MLX, and batched Whisper
+
+- Non-English sentence splitting handles Spanish, French, German, Italian, and Portuguese
+  abbreviations as well as CJK, Arabic, and Devanagari punctuation. Install
+  `pip install 'readalign[multilingual]'` to enable optional `num2words` normalization for digits.
+- On Apple Silicon with `mlx-whisper` installed (`pip install 'readalign[mlx]'`),
+  `--asr-backend auto` selects MLX automatically (or force `--asr-backend mlx` /
+  `--asr-backend faster-whisper`).
+- Pass `--batch-size N` to run faster-whisper through `BatchedInferencePipeline` when supported.
+
+### Highlight styling, accessibility metadata, and presets
+
+- Default highlight CSS includes both light and `@media (prefers-color-scheme: dark)` rules.
+  Customize it with `--highlight-color` or `--highlight-css path/to/custom.css`.
+- `--accessibility-metadata` adds EPUB Accessibility 1.1 `schema:*` metadata entries.
+- `--preset apple-books` applies Apple Books Read Aloud metadata, FXL `rendition:` prefix
+  handling, and soft-blue highlight defaults.
+- Audit outputs with `readalign check --a11y --preset apple-books book.epub` (also works with
+  `--json`).
+
+### Subcommands and ecosystem integrations
+
+- **`readalign patch`**: rebuild overlays from an existing `align.json` without re-running ASR:
+  `readalign patch --epub book.epub --audio audio/ --align align.json --out patched.epub`
+  (accepts packaging flags including `--granularity`, `--audio-format`, `--highlight-color`,
+  `--highlight-css`, `--accessibility-metadata`, and `--preset`).
+- **`readalign proof`**: analyze narration discrepancies (omissions, substitutions, insertions,
+  long pauses) and write `proof.html`, `proof-report.json`, `pickups.md`, `pickups.csv`, and DAW
+  markers (`--daw reaper|audition|protools`) into `--out-dir`.
+- **`readalign batch`**: discover and build pairs from `--library`, `--ebooks` + `--audiobooks`,
+  or `--manifest` into `--out` with `--resume`/`--no-resume`, `--fail-fast`, and `--summary`,
+  forwarding build flags.
+- **`readalign watch`**: poll `--in` for settled EPUB + audio pairs and build them into `--out`
+  (`--poll`, `--settle`, `--once`, `--state`, plus build flags).
+- **Document controls**: skip front/back matter with repeatable `--skip-doc PATTERN`, pin chapters
+  to audio tracks or time windows with `--chapters map.json`, and extract text from fixed-layout
+  EPUBs.
+- **Python API**: import `BuildOptions`, `BuildResult`, `build_book`, and `check_book` directly
+  from `readalign`.
+- **Docker watch folder**: `Dockerfile` and `docker-compose.yml` run `readalign watch` against
+  `/in`, `/out`, and `/cache`.
+- **Calibre plugin**: see `contrib/calibre-plugin/README.md` for installing the InterfaceAction
+  plugin.
 
 ### Remote audio manifests (`--external-audio-base URL`)
 

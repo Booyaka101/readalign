@@ -1,6 +1,29 @@
 # readalign progress
 
-**Current state: 1.3.3 maintenance pass ready on PR #7.**
+**Current state: v1.7 roadmap features integrated on `feat/v1.7-roadmap` (version still `1.6.0` pending PR review).**
+
+## v1.7 roadmap integration (`feat/v1.7-roadmap`)
+
+- Merged all 5 verified feature tracks cleanly with zero conflicts:
+  1. `lang-asr`: multilingual sentence splitting and text normalization (optional `num2words`),
+     MLX Whisper backend (`readalign[mlx]`), and batched faster-whisper inference (`--batch-size`).
+  2. `packaging`: word-level karaoke WebVTT and per-word `align.json` sidecars, dark-mode and
+     custom highlight CSS (`--highlight-color`, `--highlight-css`), EPUB Accessibility 1.1
+     metadata (`--accessibility-metadata`), Apple Books preset (`--preset apple-books`), and
+     `check --a11y --preset apple-books` audits.
+  3. `alignment-patch`: repeatable `--skip-doc`, fixed-layout text extraction, `--chapters` JSON
+     chapter map pinning, and `readalign patch` overlay rebuild without ASR.
+  4. `proofing`: interactive HTML proofing report (`--proof-report`), `readalign proof` narration
+     discrepancy analysis, Markdown/CSV pickup lists, and Reaper/Audition/Pro Tools DAW markers.
+  5. `ecosystem`: public Python API (`BuildOptions`, `BuildResult`, `build_book`, `check_book`),
+     `readalign batch`, `readalign watch`, Dockerfile / docker-compose.yml, and Calibre plugin
+     in `contrib/calibre-plugin/` (with `plugin-import-name-readalign_plugin.txt`).
+- Wired cross-track language plumbing across `epub.load_epub` / `annotate_document`,
+  `align.align` / `_align_subset`, and `proofing.analyze_narration`.
+- Wired all new CLI flags and subcommands in `cli.py`, synced `api.py` and `__init__.py`
+  re-exports, added `mlx` and `multilingual` optional extras in `pyproject.toml`, and updated
+  `README.md`.
+- Note: version bump to `1.7.0` and `CHANGELOG.md` update are deferred until after PR review.
 
 ## December 5 maintenance pass (1.3.3)
 

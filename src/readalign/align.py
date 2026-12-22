@@ -399,6 +399,7 @@ def _align_subset(
     words: list[Word],
     tracks: list[AudioTrack],
     *,
+    language: str | None = None,
     log=print,
 ) -> tuple[list[TimedSentence | None], list[dict], int, int, int, int, int]:
     book_tokens: list[str] = []
@@ -406,14 +407,14 @@ def _align_subset(
     sentence_spans: list[tuple[int, int]] = []
     sentence_origins: list[list[int]] = []
     for sentence in sentences:
-        tokens, origins = tokenize_words(sentence.words)
+        tokens, origins = tokenize_words(sentence.words, language=language)
         sentence_spans.append((len(book_tokens), len(book_tokens) + len(tokens)))
         sentence_origins.append(origins)
         book_tokens.extend(tokens)
         # The raw word behind every token, so the report can quote the book's own spelling.
         book_raw.extend(sentence.words[origin] for origin in origins)
 
-    asr_tokens, asr_origin = tokenize_words([word.text for word in words])
+    asr_tokens, asr_origin = tokenize_words([word.text for word in words], language=language)
     if not book_tokens:
         raise AlignmentError("the ebook contains no words to align")
 
@@ -508,6 +509,7 @@ def _align_with_chapter_map(
     chapter_map: list[dict],
     doc_hrefs: dict[int, str] | None,
     *,
+    language: str | None = None,
     log=print,
 ) -> AlignmentResult:
     doc_order: list[int] = []
@@ -571,7 +573,7 @@ def _align_with_chapter_map(
             )
             continue
         sub_timed, sub_unaligned, sub_matched, sub_book, sub_asr, _, _ = _align_subset(
-            sub_sentences, win_words, win_tracks, log=log
+            sub_sentences, win_words, win_tracks, language=language, log=log
         )
         book_total += sub_book
         asr_total += sub_asr
@@ -600,7 +602,7 @@ def _align_with_chapter_map(
             positions = [pos for idx in unmapped_docs for pos in by_doc[idx]]
             sub_sentences = [sentences[pos] for pos in positions]
             sub_timed, sub_unaligned, sub_matched, sub_book, sub_asr, _, _ = _align_subset(
-                sub_sentences, remaining_words, tracks, log=log
+                sub_sentences, remaining_words, tracks, language=language, log=log
             )
             book_total += sub_book
             asr_total += sub_asr
@@ -664,6 +666,7 @@ def align(
     log=print,
     chapter_map: list[dict] | None = None,
     doc_hrefs: dict[int, str] | None = None,
+    language: str | None = None,
 ) -> AlignmentResult:
     """Time every sentence in the book against the narration."""
     if not sentences:
@@ -675,7 +678,7 @@ def align(
         )
     if chapter_map:
         return _align_with_chapter_map(
-            sentences, words, tracks, chapter_map, doc_hrefs, log=log
+            sentences, words, tracks, chapter_map, doc_hrefs, language=language, log=log
         )
 
     (
@@ -686,7 +689,7 @@ def align(
         asr_tokens,
         trimmed_head,
         trimmed_tail,
-    ) = _align_subset(sentences, words, tracks, log=log)
+    ) = _align_subset(sentences, words, tracks, language=language, log=log)
     if matched_tokens == 0:
         raise AlignmentError(
             "no part of the narration matched the ebook. Are the audiobook and the ebook the "

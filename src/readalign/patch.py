@@ -401,6 +401,10 @@ def patch_epub(
     granularity: str = "sentence",
     narrator: str | None = None,
     external_audio_base: str | None = None,
+    highlight_color: str | None = None,
+    highlight_css: str | None = None,
+    accessibility_metadata: bool = False,
+    preset: str | None = None,
     upgrade_epub2: bool = True,
     work_dir: str | None = None,
     log=print,
@@ -475,6 +479,10 @@ def patch_epub(
             narrator=narrator,
             granularity=granularity,
             external_audio_base=remote_base,
+            highlight_color=highlight_color,
+            highlight_css=highlight_css,
+            accessibility_metadata=accessibility_metadata,
+            preset=preset,
         )
         ensure_mimetype(files)
         write_epub(resolved_out, files, package.order)

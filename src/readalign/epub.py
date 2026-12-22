@@ -304,7 +304,11 @@ def _matches_skip_pattern(item: ManifestItem, zip_path: str, patterns: tuple[str
 
 
 def load_epub(
-    path: str, *, upgrade_epub2: bool = True, skip_docs: Collection[str] = ()
+    path: str,
+    *,
+    upgrade_epub2: bool = True,
+    skip_docs: Collection[str] = (),
+    language: str | None = None,
 ) -> EpubPackage:
     """Load an EPUB package (upgrading EPUB 2 in memory when allowed) and annotate its spine."""
     if path.lower().endswith(".acsm"):
@@ -312,7 +316,11 @@ def load_epub(
     with open_archive(path) as archive:
         try:
             return _load_open(
-                path, archive, upgrade_epub2=upgrade_epub2, skip_docs=skip_docs
+                path,
+                archive,
+                upgrade_epub2=upgrade_epub2,
+                skip_docs=skip_docs,
+                language=language,
             )
         except (zipfile.BadZipFile, zlib.error, NotImplementedError, RuntimeError) as exc:
             # A corrupt member survives the central directory and only fails on read.
@@ -325,6 +333,7 @@ def _load_open(
     *,
     upgrade_epub2: bool = True,
     skip_docs: Collection[str] = (),
+    language: str | None = None,
 ) -> EpubPackage:
     order = archive.namelist()
     files: Member = {
@@ -409,7 +418,9 @@ def _load_open(
         upgraded_from_epub2=upgraded_from_epub2,
         fixed_layout=is_fixed_layout(opf_tree),
     )
-    _load_documents(package, archive, upgrade_result=upgrade_result, skip_docs=skip_docs)
+    _load_documents(
+        package, archive, upgrade_result=upgrade_result, skip_docs=skip_docs, language=language
+    )
     if not package.docs:
         if package.skipped_docs:
             raise InputError(
@@ -425,6 +436,7 @@ def _load_documents(
     *,
     upgrade_result=None,
     skip_docs: Collection[str] = (),
+    language: str | None = None,
 ) -> None:
     recovered_docs = upgrade_result.recovered_docs if upgrade_result is not None else set()
     reencoded_docs = upgrade_result.reencoded_docs if upgrade_result is not None else {}
@@ -453,7 +465,7 @@ def _load_documents(
             reencoded_from=encoding or reencoded_docs.get(zip_path),
         )
         doc.sentences = annotate_document(
-            doc.tree, doc_index, fixed_layout=package.fixed_layout
+            doc.tree, doc_index, fixed_layout=package.fixed_layout, language=language
         )
         package.docs.append(doc)
 
@@ -807,7 +819,11 @@ def _rewrite_block(
 
 
 def annotate_document(
-    tree: etree._ElementTree, doc_index: int, *, fixed_layout: bool = False
+    tree: etree._ElementTree,
+    doc_index: int,
+    *,
+    fixed_layout: bool = False,
+    language: str | None = None,
 ) -> list[Sentence]:
     """Split a content document into sentences and ensure each one has a fragment id.
 
@@ -825,7 +841,7 @@ def annotate_document(
     for block in list(_iter_text_blocks(body)):
         items = _collect_items(block, fixed_layout=fixed_layout)
         joined = "".join(item.text for item in items)
-        ranges = split_sentences(joined)
+        ranges = split_sentences(joined, language=language)
         if not ranges:
             continue
         boundaries = _snap_to_elements([end for _, end in ranges[:-1]], items)

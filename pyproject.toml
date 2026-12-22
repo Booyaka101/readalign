@@ -48,6 +48,12 @@ qwen3 = [
     "torch>=2.1",
     "qwen-asr>=0.0.6",
 ]
+mlx = [
+    "mlx-whisper>=0.4",
+]
+multilingual = [
+    "num2words>=0.5",
+]
 dev = [
     "pytest>=8.0",
     "ruff>=0.16",

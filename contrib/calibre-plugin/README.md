@@ -12,7 +12,7 @@ A minimal Calibre InterfaceAction plugin that builds an EPUB 3 Read-Along editio
 
 ## Installation
 
-1. Create a ZIP archive containing the files inside `contrib/calibre-plugin/` (`__init__.py` and `action.py` at the archive root, named for example `readalign-calibre-plugin.zip`).
+1. Create a ZIP archive containing the files inside `contrib/calibre-plugin/` (`__init__.py`, `action.py`, and `plugin-import-name-readalign_plugin.txt` at the archive root, named for example `readalign-calibre-plugin.zip`).
 2. Open Calibre and go to **Preferences -> Plugins -> Load plugin from file**.
 3. Select the ZIP file, confirm the prompt, and restart Calibre.
 4. Add **ReadAlign** to your main toolbar via **Preferences -> Toolbars & menus**.
