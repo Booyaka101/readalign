@@ -400,3 +400,26 @@ def test_skip_docs_records_unmatched_patterns(tmp_path):
     package = load_epub(path, skip_docs=["chapter1.xhtml", "nonexistent.xhtml", "typo*.xhtml"])
     assert package.skipped_docs == ["chapter1.xhtml"]
     assert package.unmatched_skip_docs == ["nonexistent.xhtml", "typo*.xhtml"]
+
+
+def test_heading_sentences_set_is_heading_flag(tmp_path):
+    from readalign.epub import Sentence
+
+    default_sentence = Sentence(0, 0, "s-1", "Plain text.", ["Plain", "text."])
+    assert default_sentence.is_heading is False
+
+    body = (
+        "<h1>Chapter One</h1>"
+        "<div><h2><span>The Voyage Begins</span></h2></div>"
+        "<p>The ship left the harbour at dawn. The wind was steady.</p>"
+        "<h6>Appendix Note</h6>"
+    )
+    path = build_epub(str(tmp_path / "headings.epub"), chapters=[("Headings", body)])
+    sentences = sentences_of(load_epub(path))
+    assert [(s.text, s.is_heading) for s in sentences] == [
+        ("Chapter One", True),
+        ("The Voyage Begins", True),
+        ("The ship left the harbour at dawn.", False),
+        ("The wind was steady.", False),
+        ("Appendix Note", True),
+    ]
