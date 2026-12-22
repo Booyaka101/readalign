@@ -731,6 +731,23 @@ def _strip_outer_quotes(raw: str) -> str:
     return cleaned
 
 
+def _resolve_coverage_rate(cov: dict[str, Any]) -> float | None:
+    rate = cov.get("coverage_rate")
+    if rate is not None:
+        return rate
+    aligned = cov.get("aligned")
+    sentences = cov.get("sentences")
+    if (
+        isinstance(sentences, (int, float))
+        and not isinstance(sentences, bool)
+        and sentences > 0
+        and isinstance(aligned, (int, float))
+        and not isinstance(aligned, bool)
+    ):
+        return aligned / sentences
+    return None
+
+
 def _extract_build_metrics(report: dict[str, Any] | None) -> dict[str, Any]:
     if not isinstance(report, dict):
         return {}
@@ -740,7 +757,7 @@ def _extract_build_metrics(report: dict[str, Any] | None) -> dict[str, Any]:
     inp = report.get("input") or {}
     return {
         "title": inp.get("title") or "",
-        "coverage_rate": cov.get("coverage_rate"),
+        "coverage_rate": _resolve_coverage_rate(cov),
         "aligned": cov.get("aligned"),
         "sentences": cov.get("sentences"),
         "token_match_rate": cov.get("token_match_rate"),
@@ -770,7 +787,7 @@ def _extract_proof_metrics(report_payload: dict[str, Any] | None) -> dict[str, A
         "insertion": summary.get("insertion", 0),
         "long_pause": summary.get("long_pause", 0),
         "low_asr_confidence": summary.get("low_asr_confidence", 0),
-        "coverage_rate": cov.get("coverage_rate"),
+        "coverage_rate": _resolve_coverage_rate(cov),
         "token_match_rate": cov.get("token_match_rate"),
         "max_drift": drift.get("max"),
     }

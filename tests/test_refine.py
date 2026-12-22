@@ -291,3 +291,136 @@ def test_refine_qwen3_japanese_and_french_use_language_tokenization(tmp_path, mo
     assert words == ["en", "1984", "a", "paris"]
     assert spans == [(0, 4)]
     assert origins == [0, 1, 2, 3]
+
+
+def test_safe_torch_inference_context_disables_cudnn_on_windows_cuda_with_ct2(monkeypatch):
+    import contextlib
+    import sys
+    from types import SimpleNamespace
+
+    calls: list[bool] = []
+
+    @contextlib.contextmanager
+    def fake_flags(*, enabled: bool):
+        calls.append(enabled)
+        try:
+            yield
+        finally:
+            calls.append(not enabled)
+
+    fake_torch = SimpleNamespace(
+        backends=SimpleNamespace(cudnn=SimpleNamespace(flags=fake_flags))
+    )
+
+    # Windows + cuda + ctranslate2 loaded -> disables cuDNN for the block
+    monkeypatch.setattr(refine_mod.os, "name", "nt")
+    monkeypatch.setitem(sys.modules, "ctranslate2", SimpleNamespace())
+    with refine_mod._safe_torch_inference_context(fake_torch, "cuda"):
+        assert calls == [False]
+    assert calls == [False, True]
+
+    # CPU -> does not disable cuDNN
+    calls.clear()
+    with refine_mod._safe_torch_inference_context(fake_torch, "cpu"):
+        assert calls == []
+
+    # None torch module -> no-op
+    with refine_mod._safe_torch_inference_context(None, "cuda"):
+        assert calls == []
+
+    # Non-Windows -> does not disable cuDNN
+    monkeypatch.setattr(refine_mod.os, "name", "posix")
+    with refine_mod._safe_torch_inference_context(fake_torch, "cuda"):
+        assert calls == []
+
+    # Windows + cuda without ctranslate2 -> does not disable cuDNN
+    monkeypatch.setattr(refine_mod.os, "name", "nt")
+    monkeypatch.delitem(sys.modules, "ctranslate2", raising=False)
+    with refine_mod._safe_torch_inference_context(fake_torch, "cuda"):
+        assert calls == []
+
+
+def test_refine_mms_wraps_model_call_with_safe_cudnn_context(tmp_path, monkeypatch):
+    import contextlib
+    import sys
+    from types import SimpleNamespace
+
+    epub = build_epub(
+        str(tmp_path / "single.epub"),
+        chapters=[("One", "<p>Hello world.</p>")],
+    )
+    package = load_epub(epub)
+    sentences = [s for doc in package.docs for s in doc.sentences]
+    words = speak(sentences, start=1.0)
+    duration = words[-1].end + 2.0
+    tracks = make_tracks([duration])
+    tracks[0].wav_path = _write_silent_wav(str(tmp_path / "part001.wav"), duration)
+    result = align(sentences, words, tracks, log=lambda *_: None)
+
+    state = {"cudnn_enabled": True, "saw_disabled_in_forward": None}
+
+    @contextlib.contextmanager
+    def fake_flags(*, enabled: bool):
+        prev = state["cudnn_enabled"]
+        state["cudnn_enabled"] = enabled
+        try:
+            yield
+        finally:
+            state["cudnn_enabled"] = prev
+
+    class FakeTensor:
+        def __init__(self, n_samples: int) -> None:
+            self._n = n_samples
+
+        def unsqueeze(self, _dim: int):
+            return self
+
+        def to(self, _device: str):
+            return self
+
+        def size(self, dim: int) -> int:
+            return self._n if dim == 1 else 1
+
+        def __getitem__(self, _idx: int):
+            return self
+
+    class FakeModel:
+        def __call__(self, waveform):
+            state["saw_disabled_in_forward"] = not state["cudnn_enabled"]
+            return FakeTensor(100), None
+
+    class FakeSpan:
+        def __init__(self, start: int, end: int) -> None:
+            self.start = start
+            self.end = end
+
+    class FakeBundle:
+        def get_tokenizer(self):
+            return lambda ws: ws
+
+        def get_aligner(self):
+            return lambda _emission, ws: [
+                [FakeSpan(10 + i * 20, 20 + i * 20)] for i, _ in enumerate(ws)
+            ]
+
+        def get_dict(self):
+            return list("abcdefghijklmnopqrstuvwxyz")
+
+    fake_torch = SimpleNamespace(
+        from_numpy=lambda arr: FakeTensor(int(arr.size)),
+        inference_mode=contextlib.nullcontext,
+        backends=SimpleNamespace(cudnn=SimpleNamespace(flags=fake_flags)),
+    )
+
+    monkeypatch.setattr(refine_mod.os, "name", "nt")
+    monkeypatch.setitem(sys.modules, "ctranslate2", SimpleNamespace())
+    monkeypatch.setattr(
+        refine_mod,
+        "_load_bundle",
+        lambda _device: (fake_torch, FakeBundle(), FakeModel(), "cuda"),
+    )
+
+    info = refine_mod._refine_mms(result, tracks, device="cuda", language="en", log=lambda *_: None)
+    assert info["aligner"] == "mms"
+    assert state["saw_disabled_in_forward"] is True
+    assert state["cudnn_enabled"] is True

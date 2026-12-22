@@ -12,8 +12,11 @@ weights are never downloaded otherwise.
 
 from __future__ import annotations
 
+import contextlib
 import difflib
 import math
+import os
+import sys
 from typing import Any
 
 import numpy as np
@@ -373,6 +376,22 @@ def _enforce_refined_monotonic(entries: list[TimedSentence], tracks: list[AudioT
         enforce_monotonic(entries, tracks, record_drift=False)
 
 
+def _safe_torch_inference_context(torch_module: Any | None, resolved_device: str):
+    """Disable cuDNN on Windows CUDA when ctranslate2 is already loaded to avoid DLL clash."""
+    if (
+        torch_module is not None
+        and os.name == "nt"
+        and resolved_device == "cuda"
+        and "ctranslate2" in sys.modules
+    ):
+        backends = getattr(torch_module, "backends", None)
+        cudnn = getattr(backends, "cudnn", None)
+        flags = getattr(cudnn, "flags", None)
+        if callable(flags):
+            return flags(enabled=False)
+    return contextlib.nullcontext()
+
+
 def _refine_mms(
     result: AlignmentResult,
     tracks: list[AudioTrack],
@@ -413,7 +432,7 @@ def _refine_mms(
                 continue
             waveform = torch.from_numpy(samples).unsqueeze(0).to(resolved)
             try:
-                with torch.inference_mode():
+                with torch.inference_mode(), _safe_torch_inference_context(torch, resolved):
                     emission, _ = model(waveform)
                     token_spans = aligner(emission[0], tokenizer(words))
             except Exception as exc:
@@ -501,13 +520,14 @@ def _refine_qwen3(
             if samples.size < SAMPLE_RATE // 10:
                 continue
             try:
-                aligned = align_words_qwen3(
-                    model,
-                    samples,
-                    SAMPLE_RATE,
-                    chunk_text,
-                    language=resolved_lang,
-                )
+                with _safe_torch_inference_context(sys.modules.get("torch"), resolved):
+                    aligned = align_words_qwen3(
+                        model,
+                        samples,
+                        SAMPLE_RATE,
+                        chunk_text,
+                        language=resolved_lang,
+                    )
             except Exception as exc:
                 failed += 1
                 if failed == 1:

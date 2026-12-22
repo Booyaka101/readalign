@@ -768,6 +768,29 @@ def test_unmatched_skip_doc_surfaces_in_build_and_proof_reports(tmp_path, monkey
     assert rc == 0
     proof_report = json.loads((proof_dir / "proof-report.json").read_text(encoding="utf-8"))
     assert any("typo-proof.xhtml" in w for w in proof_report["report"]["warnings"])
+    assert "skipped_docs" not in proof_report["report"]
+
+    matched_proof_dir = tmp_path / "proof-skipped"
+    rc = cli.main(
+        [
+            "proof",
+            "--epub",
+            src_epub,
+            "--audio",
+            str(audio_file),
+            "--out-dir",
+            str(matched_proof_dir),
+            "--skip-doc",
+            "chapter2.xhtml",
+            "--no-cache",
+            "--quiet",
+        ]
+    )
+    assert rc == 0
+    matched_report = json.loads(
+        (matched_proof_dir / "proof-report.json").read_text(encoding="utf-8")
+    )
+    assert matched_report["report"]["skipped_docs"] == ["chapter2.xhtml"]
 
 
 def test_positional_build_both_orders_and_default_out(tmp_path, monkeypatch):

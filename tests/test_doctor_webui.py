@@ -337,6 +337,37 @@ class TestWebUiHelpers:
         finally:
             first.server_close()
 
+    def test_extract_metrics_computes_coverage_rate_when_absent(self) -> None:
+        build_metrics = webui._extract_build_metrics(
+            {
+                "input": {"title": "Aesop"},
+                "coverage": {"aligned": 18, "sentences": 18, "token_match_rate": 0.99},
+                "drift": {"max": 0.2},
+            }
+        )
+        assert build_metrics["coverage_rate"] == pytest.approx(1.0)
+
+        proof_metrics = webui._extract_proof_metrics(
+            {
+                "analysis": {"summary": {"total_issues": 3}},
+                "report": {
+                    "input": {"title": "Aesop"},
+                    "coverage": {"aligned": 9, "sentences": 10},
+                },
+            }
+        )
+        assert proof_metrics["coverage_rate"] == pytest.approx(0.9)
+
+        # Explicit coverage_rate is preserved; zero sentences yields None cleanly.
+        explicit = webui._extract_build_metrics(
+            {"coverage": {"coverage_rate": 0.75, "aligned": 10, "sentences": 10}}
+        )
+        assert explicit["coverage_rate"] == pytest.approx(0.75)
+        empty = webui._extract_proof_metrics(
+            {"report": {"coverage": {"aligned": 0, "sentences": 0}}}
+        )
+        assert empty["coverage_rate"] is None
+
 
 # ---------------------------------------------------------------------------
 # Live Studio Server Tests (ThreadingHTTPServer on port=0)

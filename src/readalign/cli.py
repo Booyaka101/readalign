@@ -1246,6 +1246,7 @@ def run_proof(args) -> int:
             extras={
                 "asr_backend": asr_info.get("backend", getattr(args, "asr_backend", "auto")),
                 "batch_size": asr_info.get("batch_size", getattr(args, "batch_size", 1)),
+                **({"skipped_docs": list(package.skipped_docs)} if package.skipped_docs else {}),
             },
         )
         analysis = analyze_narration(
