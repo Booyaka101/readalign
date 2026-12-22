@@ -815,17 +815,37 @@ _JS = """
     searchInput.addEventListener("input", applyFilters);
   }
 
+  var pendingSeeks = {};
+
+  function seekAndPlay(player, time) {
+    try {
+      player.currentTime = time;
+      var p = player.play();
+      if (p && typeof p.catch === "function") { p.catch(function () {}); }
+    } catch (e) {}
+  }
+
   document.querySelectorAll(".seek-btn").forEach(function (btn) {
     btn.addEventListener("click", function () {
       var track = btn.dataset.track || "";
       var time = parseFloat(btn.dataset.time || "0");
       var player = document.querySelector('audio[data-track="' + track + '"]');
       if (!player || isNaN(time)) { return; }
-      try {
-        player.currentTime = time;
-        var p = player.play();
-        if (p && typeof p.catch === "function") { p.catch(function () {}); }
-      } catch (e) {}
+      if (pendingSeeks[track]) {
+        player.removeEventListener("loadedmetadata", pendingSeeks[track]);
+        delete pendingSeeks[track];
+      }
+      if (player.readyState >= 1) {
+        seekAndPlay(player, time);
+        return;
+      }
+      var onLoaded = function () {
+        delete pendingSeeks[track];
+        seekAndPlay(player, time);
+      };
+      pendingSeeks[track] = onLoaded;
+      player.addEventListener("loadedmetadata", onLoaded, { once: true });
+      try { player.load(); } catch (e) {}
     });
   });
 })();
@@ -841,7 +861,7 @@ def _render_audio_dock(safe_sources: dict[int, str], track_names: dict[int, str]
         rows.append(
             '<div class="audio-row">'
             f'<span class="audio-label">{html.escape(label)}</span>'
-            f'<audio controls preload="none" data-track="{index}" '
+            f'<audio controls preload="metadata" data-track="{index}" '
             f'src="{html.escape(uri, quote=True)}"></audio>'
             "</div>"
         )

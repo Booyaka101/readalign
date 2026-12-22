@@ -7,6 +7,8 @@ import io
 import json
 import os
 import re
+import shutil
+import subprocess
 from pathlib import Path
 from urllib.parse import unquote
 
@@ -452,6 +454,18 @@ def test_write_proof_bundle_uses_real_source_and_source_offset(tmp_path):
     assert src_match is not None
     assert (html_path.parent / unquote(src_match.group(1))).resolve() == audio_file.resolve()
     assert 'data-time="135.000"' in html_text
+    assert 'preload="metadata"' in html_text
+    assert 'preload="none"' not in html_text
+    assert "loadedmetadata" in html_text
+    assert "{ once: true }" in html_text
+    node = shutil.which("node")
+    if node:
+        script_match = re.search(r"<script>(.*?)</script>", html_text, re.DOTALL)
+        assert script_match is not None
+        js_file = tmp_path / "proof-check.js"
+        js_file.write_text(script_match.group(1), encoding="utf-8")
+        proc = subprocess.run([node, "--check", str(js_file)], capture_output=True, text=True)
+        assert proc.returncode == 0, proc.stderr
 
 
 def test_analyze_narration_handles_empty_alignment(tmp_path):
