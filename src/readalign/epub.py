@@ -6,6 +6,7 @@ modified in that copy, and :mod:`readalign.package` writes the result somewhere 
 
 from __future__ import annotations
 
+import fnmatch
 import posixpath
 import re
 import zipfile
@@ -19,6 +20,7 @@ from lxml import etree
 from .errors import DRMError, InputError
 from .members import ArchiveMember, Member, open_archive
 from .sentences import split_sentences
+from .textnorm import split_raw_words
 
 XHTML_NS = "http://www.w3.org/1999/xhtml"
 OPF_NS = "http://www.idpf.org/2007/opf"
@@ -39,6 +41,7 @@ _BLOCK_TAGS = {
     "h4", "h5", "h6", "header", "hgroup", "li", "main", "nav", "ol", "p", "section", "table",
     "tbody", "td", "tfoot", "th", "thead", "tr", "ul",
 }
+_HEADING_TAGS = {"h1", "h2", "h3", "h4", "h5", "h6"}
 _SKIP_TAGS = {"script", "style", "head", "title", "audio", "video", "iframe", "template"}
 _ATOMIC_TAGS = {"svg", "math"}
 
@@ -65,6 +68,12 @@ ESCAPABLE_TAGS = {
 _MARKER_TYPES = {"noteref", "pagebreak"}
 
 _ID_SAFE = re.compile(r"[^A-Za-z0-9._-]")
+_POSITION_STYLE_RE = re.compile(
+    r"(?:^|;)\s*(?:position\s*:\s*(?:absolute|fixed)|left\s*:|right\s*:|top\s*:|bottom\s*:|transform\s*:)",
+    re.IGNORECASE,
+)
+_CLOSING_PUNCT = frozenset(".,;:!?)]}»\u201d\u2019")
+_OPENING_PUNCT = frozenset("([{\"\u00ab\u201c\u2018")
 
 
 def _is_marker(element: etree._Element) -> bool:
@@ -105,6 +114,8 @@ class Sentence:
     words: list[str]
     #: Enclosing structures, outermost first, whether skippable or merely escapable.
     structure: tuple[Structure, ...] = ()
+    #: True when the sentence comes from a heading element (h1-h6).
+    is_heading: bool = False
 
 
 @dataclass
@@ -173,6 +184,9 @@ class EpubPackage:
     docs: list[ContentDoc]
     source_epub_version: str = ""
     upgraded_from_epub2: bool = False
+    fixed_layout: bool = False
+    skipped_docs: list[str] = field(default_factory=list)
+    unmatched_skip_docs: list[str] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         if not self.source_epub_version:
@@ -188,6 +202,12 @@ class EpubPackage:
 
     def title(self) -> str | None:
         for element in self.opf_tree.getroot().iter(f"{{{DC_NS}}}title"):
+            if element.text and element.text.strip():
+                return element.text.strip()
+        return None
+
+    def language(self) -> str | None:
+        for element in self.opf_tree.getroot().iter(f"{{{DC_NS}}}language"):
             if element.text and element.text.strip():
                 return element.text.strip()
         return None
@@ -264,20 +284,70 @@ def _check_drm(files: dict[str, bytes]) -> None:
             raise DRMError("readalign does not handle DRM-protected files")
 
 
-def load_epub(path: str, *, upgrade_epub2: bool = True) -> EpubPackage:
+def is_fixed_layout(opf_tree: etree._ElementTree) -> bool:
+    """Return True if the package OPF declares rendition:layout as pre-paginated."""
+    root = opf_tree.getroot()
+    for element in root.iter(f"{{{OPF_NS}}}meta"):
+        prop = (element.get("property") or "").strip().lower()
+        if prop == "rendition:layout" and not element.get("refines"):
+            return (element.text or "").strip().lower() == "pre-paginated"
+    return False
+
+
+def _matching_skip_patterns(
+    item: ManifestItem, zip_path: str, patterns: tuple[str, ...]
+) -> list[str]:
+    if not patterns:
+        return []
+    href_raw = item.href.replace("\\", "/")
+    href_decoded = unquote(href_raw)
+    zip_norm = zip_path.replace("\\", "/")
+    candidates = (
+        href_raw.casefold(),
+        href_decoded.casefold(),
+        zip_norm.casefold(),
+        posixpath.basename(href_decoded).casefold(),
+        posixpath.basename(zip_norm).casefold(),
+    )
+    matched: list[str] = []
+    for pattern in patterns:
+        pat = pattern.replace("\\", "/").casefold()
+        if any(fnmatch.fnmatchcase(candidate, pat) for candidate in candidates):
+            matched.append(pattern)
+    return matched
+
+
+def load_epub(
+    path: str,
+    *,
+    upgrade_epub2: bool = True,
+    skip_docs: Collection[str] = (),
+    language: str | None = None,
+) -> EpubPackage:
     """Load an EPUB package (upgrading EPUB 2 in memory when allowed) and annotate its spine."""
     if path.lower().endswith(".acsm"):
         raise DRMError("readalign does not handle DRM-protected files")
     with open_archive(path) as archive:
         try:
-            return _load_open(path, archive, upgrade_epub2=upgrade_epub2)
+            return _load_open(
+                path,
+                archive,
+                upgrade_epub2=upgrade_epub2,
+                skip_docs=skip_docs,
+                language=language,
+            )
         except (zipfile.BadZipFile, zlib.error, NotImplementedError, RuntimeError) as exc:
             # A corrupt member survives the central directory and only fails on read.
             raise InputError(f"{path} is not a readable EPUB: {exc}") from None
 
 
 def _load_open(
-    path: str, archive: zipfile.ZipFile, *, upgrade_epub2: bool = True
+    path: str,
+    archive: zipfile.ZipFile,
+    *,
+    upgrade_epub2: bool = True,
+    skip_docs: Collection[str] = (),
+    language: str | None = None,
 ) -> EpubPackage:
     order = archive.namelist()
     files: Member = {
@@ -360,24 +430,44 @@ def _load_open(
         docs=[],
         source_epub_version=source_version,
         upgraded_from_epub2=upgraded_from_epub2,
+        fixed_layout=is_fixed_layout(opf_tree),
     )
-    _load_documents(package, archive, upgrade_result=upgrade_result)
+    _load_documents(
+        package, archive, upgrade_result=upgrade_result, skip_docs=skip_docs, language=language
+    )
     if not package.docs:
+        if package.skipped_docs:
+            raise InputError(
+                f"{path} has no XHTML content documents left after applying skip_docs"
+            )
         raise InputError(f"{path} has no XHTML content documents in its spine")
     return package
 
 
 def _load_documents(
-    package: EpubPackage, archive: zipfile.ZipFile, *, upgrade_result=None
+    package: EpubPackage,
+    archive: zipfile.ZipFile,
+    *,
+    upgrade_result=None,
+    skip_docs: Collection[str] = (),
+    language: str | None = None,
 ) -> None:
     recovered_docs = upgrade_result.recovered_docs if upgrade_result is not None else set()
     reencoded_docs = upgrade_result.reencoded_docs if upgrade_result is not None else {}
+    effective_language = language if language is not None else package.language()
+    patterns = tuple(pattern.strip() for pattern in skip_docs if pattern and pattern.strip())
+    matched_patterns: set[str] = set()
     for item_id in package.spine_ids:
         item = package.manifest.get(item_id)
         if item is None or item.media_type != "application/xhtml+xml":
             continue
         zip_path = package.resolve(item.href)
         if zip_path not in package.files:
+            continue
+        hits = _matching_skip_patterns(item, zip_path, patterns)
+        if hits:
+            matched_patterns.update(hits)
+            package.skipped_docs.append(item.href)
             continue
         existing = package.files[zip_path]
         data = existing if isinstance(existing, bytes) else archive.read(zip_path)
@@ -392,8 +482,15 @@ def _load_documents(
             recovered=recovered or (zip_path in recovered_docs),
             reencoded_from=encoding or reencoded_docs.get(zip_path),
         )
-        doc.sentences = annotate_document(doc.tree, doc_index)
+        doc.sentences = annotate_document(
+            doc.tree, doc_index, fixed_layout=package.fixed_layout, language=effective_language
+        )
         package.docs.append(doc)
+    seen_unmatched: set[str] = set()
+    for pattern in patterns:
+        if pattern not in matched_patterns and pattern not in seen_unmatched:
+            seen_unmatched.add(pattern)
+            package.unmatched_skip_docs.append(pattern)
 
 
 # --- sentence extraction and id assignment ---------------------------------------------------
@@ -413,25 +510,103 @@ class _Item:
         return self.start + len(self.text)
 
 
-def _collect_items(block: etree._Element) -> list[_Item]:
+def _is_positioned(element: etree._Element) -> bool:
+    style = element.get("style")
+    return bool(style and _POSITION_STYLE_RE.search(style))
+
+
+def _needs_separator(prev_text: str, next_text: str) -> bool:
+    return bool(
+        prev_text
+        and next_text
+        and not prev_text[-1].isspace()
+        and not next_text[0].isspace()
+        and next_text[0] not in _CLOSING_PUNCT
+        and prev_text[-1] not in _OPENING_PUNCT
+    )
+
+
+def _should_insert_separator(
+    prev_elem: etree._Element | None,
+    curr_elem: etree._Element,
+    prev_text: str,
+    curr_text: str,
+    *,
+    fixed_layout: bool = False,
+) -> bool:
+    if prev_elem is None or not _needs_separator(prev_text, curr_text):
+        return False
+    if _is_positioned(prev_elem) or _is_positioned(curr_elem):
+        return True
+    return (
+        fixed_layout
+        and local_name(prev_elem.tag) == "span"
+        and local_name(curr_elem.tag) == "span"
+    )
+
+
+def _element_text(element: etree._Element, *, fixed_layout: bool = False) -> str:
+    """Return an element's text, separating adjacent positioned runs so words do not merge."""
+    if not isinstance(element.tag, str):
+        return ""
+    parts: list[str] = []
+    prev_elem: etree._Element | None = None
+    prev_text = ""
+    if element.text:
+        parts.append(element.text)
+        prev_text = element.text
+    for child in element:
+        if isinstance(child.tag, str):
+            child_text = _element_text(child, fixed_layout=fixed_layout)
+            if child_text:
+                if _should_insert_separator(
+                    prev_elem, child, prev_text, child_text, fixed_layout=fixed_layout
+                ):
+                    parts.append(" ")
+                parts.append(child_text)
+                prev_text = child_text
+                prev_elem = child
+        if child.tail:
+            parts.append(child.tail)
+            prev_text = child.tail
+            prev_elem = None
+    return "".join(parts)
+
+
+def _collect_items(block: etree._Element, *, fixed_layout: bool = False) -> list[_Item]:
     items: list[_Item] = []
     position = 0
+    prev_elem: etree._Element | None = None
+    prev_text = ""
     if block.text:
         items.append(_Item("text", block, block.text, position))
         position += len(block.text)
+        prev_text = block.text
     for child in block:
         if not isinstance(child.tag, str):
             if child.tail:
                 items.append(_Item("text", child, child.tail, position))
                 position += len(child.tail)
+                prev_text = child.tail
+                prev_elem = None
             continue
         skip = local_name(child.tag) in _SKIP_TAGS or _is_marker(child)
-        text = "" if skip else "".join(child.itertext())
+        text = "" if skip else _element_text(child, fixed_layout=fixed_layout)
+        if text and _should_insert_separator(
+            prev_elem, child, prev_text, text, fixed_layout=fixed_layout
+        ):
+            items.append(_Item("sep", child, " ", position))
+            position += 1
         items.append(_Item("elem", child, text, position))
         position += len(text)
+        if text:
+            prev_text = text
+            prev_elem = child
         if child.tail:
             items.append(_Item("text", child, child.tail, position))
             position += len(child.tail)
+            prev_text = child.tail
+            prev_elem = None
     return items
 
 
@@ -550,6 +725,8 @@ def _slice_items(items: list[_Item], start: int, end: int) -> list[str | etree._
     """The content of character range ``[start, end)`` as text fragments and whole elements."""
     pieces: list[str | etree._Element] = []
     for item in items:
+        if item.kind == "sep":
+            continue
         if item.start == item.end:
             # An element contributing no text (a note marker, a page break) has no range to
             # overlap, so it is placed by position instead. Without this it falls between two
@@ -613,6 +790,16 @@ def _structure_chain(
     return tuple(chain), groups
 
 
+def _is_heading_block(block: etree._Element, body: etree._Element) -> bool:
+    """Return True when ``block`` is a heading element (h1-h6) or sits inside one."""
+    node: etree._Element | None = block
+    while node is not None and node is not body and isinstance(node.tag, str):
+        if local_name(node.tag).lower() in _HEADING_TAGS:
+            return True
+        node = node.getparent()
+    return False
+
+
 def _rewrite_block(
     block: etree._Element,
     items: list[_Item],
@@ -664,7 +851,13 @@ def _rewrite_block(
     return results, counter
 
 
-def annotate_document(tree: etree._ElementTree, doc_index: int) -> list[Sentence]:
+def annotate_document(
+    tree: etree._ElementTree,
+    doc_index: int,
+    *,
+    fixed_layout: bool = False,
+    language: str | None = None,
+) -> list[Sentence]:
     """Split a content document into sentences and ensure each one has a fragment id.
 
     ``doc_index`` is the document's position in the spine, counted from zero, and is what
@@ -679,9 +872,9 @@ def annotate_document(tree: etree._ElementTree, doc_index: int) -> list[Sentence
     counter = 0
     groups = 0
     for block in list(_iter_text_blocks(body)):
-        items = _collect_items(block)
+        items = _collect_items(block, fixed_layout=fixed_layout)
         joined = "".join(item.text for item in items)
-        ranges = split_sentences(joined)
+        ranges = split_sentences(joined, language=language)
         if not ranges:
             continue
         boundaries = _snap_to_elements([end for _, end in ranges[:-1]], items)
@@ -704,9 +897,10 @@ def annotate_document(tree: etree._ElementTree, doc_index: int) -> list[Sentence
         if not units:
             continue
         structure, groups = _structure_chain(block, body, label, taken, groups)
+        is_heading = _is_heading_block(block, body)
         produced, counter = _rewrite_block(block, items, units, label, counter, taken)
         for identifier, text in produced:
-            words = text.split()
+            words = split_raw_words(text, language=language)
             if not words:
                 continue
             sentences.append(
@@ -714,9 +908,10 @@ def annotate_document(tree: etree._ElementTree, doc_index: int) -> list[Sentence
                     doc_index=doc_index,
                     index=len(sentences),
                     fragment_id=identifier,
-                    text=" ".join(words),
+                    text=" ".join(text.split()),
                     words=words,
                     structure=structure,
+                    is_heading=is_heading,
                 )
             )
     return sentences

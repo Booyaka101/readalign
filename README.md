@@ -7,9 +7,31 @@ supports EPUB 3 read-aloud.
 Everything runs on your machine. There is no account, no API key and no upload. The only network
 access is the one-time download of the speech model.
 
-```
-readalign build --audio audiobook/ --epub book.epub --out read-along.epub
-```
+## Easiest ways to start
+
+1. **Browser Studio workbench** (drag and drop your EPUB and audiobook, live environment badges,
+   presets, and built-in proof viewer):
+
+   ```
+   readalign ui
+   ```
+
+2. **One short command** (auto-detects the EPUB and audio in either order and writes
+   `<epub-stem>-readalong.epub` in the current directory):
+
+   ```
+   readalign build book.epub audiobook.m4b
+   ```
+
+3. **Check your setup** (verifies Python, ffmpeg/ffprobe, GPU acceleration, optional extras, and
+   epubcheck):
+
+   ```
+   readalign doctor
+   ```
+
+The explicit flag syntax (`readalign build --audio audiobook/ --epub book.epub --out read-along.epub`)
+remains supported everywhere.
 
 ## What it produces
 
@@ -61,7 +83,7 @@ Two minutes of audio is not worth spinning up a GPU for, hence `--device cpu`. R
 from that command, on a cold cache:
 
 ```
-readalign 1.1.0
+readalign 1.7.0
 reading examples/aesop/aesop-two-fables.epub
   2 content documents, 18 sentences
 preparing 1 audio file(s)
@@ -214,12 +236,17 @@ take precedence over this gate when more than one check fails.
 ## Options
 
 ```
+[INPUT INPUT]            optional positional EPUB and audio input in either order
 --audio PATH             a file, a directory of numbered files, or a glob
 --epub PATH              the matching DRM-free EPUB (EPUB 2 is upgraded to EPUB 3 in memory)
---out PATH               the EPUB to write
+--out PATH               the EPUB to write (default: <epub-stem>-readalong.epub)
 --report PATH            JSON report path (default: readalign-report.json beside --out)
---model NAME             faster-whisper model (default: large-v3-turbo)
+--open                   serve and open the proof report in your browser when done
+                         (enables --proof-report if not set)
+--model NAME             ASR model name (default: large-v3-turbo)
 --language CODE          ISO code of the narration (default: detect)
+--asr-backend NAME       auto (default), faster-whisper, or mlx (Apple Silicon)
+--batch-size N           batch size for faster-whisper batched inference (default: 1)
 --drift-threshold SECS   exit 3 if any sentence drifts more than this (default: 2.5)
 --min-token-match N      exit 5 if matched book-token fraction is below N (0 to 1; default: 0)
 --sidecars/--no-sidecars write WebVTT and align.json next to the output (default: on)
@@ -232,11 +259,18 @@ take precedence over this gate when more than one check fails.
 --external-audio-base URL
                          host audio remotely under an http:// or https:// base URL instead
                          of embedding audio files inside the EPUB
+--highlight-color COLOR  custom CSS background color for the active read-along highlight
+--highlight-css PATH     path to a custom CSS file for media-overlay highlighting
+--accessibility-metadata add EPUB Accessibility 1.1 schema.org metadata
+--preset apple-books     apply Apple Books metadata and highlight defaults
+--skip-doc PATTERN       skip spine document matching href, filename, or glob (repeatable)
+--chapters PATH          JSON chapter map pinning documents to audio tracks or time windows
+--proof-report [PATH]    write an interactive HTML proofing report next to --out (or at PATH)
 --device auto|cuda|cpu   where to run the recogniser (default: auto)
 --beam-size N            whisper beam size (default: 5)
 --no-vad                 disable the voice-activity filter
 --audio-bitrate RATE     bitrate when audio has to be transcoded (default: 96k)
---audio-format auto|mp3  preserve supported codecs (default: auto), or use MP3 for compatibility
+--audio-format MODE      auto (default, preserves supported codecs), mp3, or aac (transcodes to .m4a)
 --split-chapters POLICY  split monolithic audio at embedded chapters or max duration:
                          auto, always, or never (default: auto)
 --max-track-minutes N    max minutes per prepared track before cutting at silence; 0 disables
@@ -320,7 +354,71 @@ Two opt-in forced-alignment backends can sharpen Whisper's sentence and word bou
 By default (`--granularity sentence`), each sentence gets one `<span id="...">` and one SMIL
 `<par>` node. Pass `--granularity word` to wrap individual words in nested `<span id="...-wN">`
 elements and emit word-level `<par>` timing nodes inside each sentence's `<seq>` using streaming
-SMIL serialization.
+SMIL serialization. Word-level sidecars include karaoke timestamps in WebVTT and per-word rows in
+`align.json`.
+
+### Multilingual support, MLX, and batched Whisper
+
+- Non-English sentence splitting handles Spanish, French, German, Italian, and Portuguese
+  abbreviations as well as CJK, Arabic, and Devanagari punctuation. Install
+  `pip install 'readalign[multilingual]'` to enable optional `num2words` normalization for digits.
+- On Apple Silicon with `mlx-whisper` installed (`pip install 'readalign[mlx]'`),
+  `--asr-backend auto` selects MLX automatically (or force `--asr-backend mlx` /
+  `--asr-backend faster-whisper`).
+- Pass `--batch-size N` to run faster-whisper through `BatchedInferencePipeline` when supported.
+
+### Highlight styling, accessibility metadata, and presets
+
+- Default highlight CSS includes both light and `@media (prefers-color-scheme: dark)` rules.
+  Customize it with `--highlight-color` or `--highlight-css path/to/custom.css`.
+- `--accessibility-metadata` adds EPUB Accessibility 1.1 `schema:*` metadata entries.
+- `--preset apple-books` applies Apple Books Read Aloud metadata, FXL `rendition:` prefix
+  handling, and soft-blue highlight defaults. With `--audio-format auto`, incompatible Opus inputs
+  are automatically transcoded to AAC `.m4a` so `check --a11y --preset apple-books` passes.
+- Audit outputs with `readalign check --a11y --preset apple-books book.epub` (also works with
+  `--json`).
+
+### Subcommands and ecosystem integrations
+
+- **`readalign ui`**: launch the local Studio Web Workbench (`--port`, default `8780`; `--no-open`;
+  `--work-dir`) on `127.0.0.1` for drag-and-drop Build and Proof jobs, live doctor status badges,
+  presets, and Range-capable proof playback.
+- **`readalign doctor`**: check Python, `ffmpeg`/`ffprobe`, CUDA/MLX/CPU acceleration,
+  `faster-whisper`, optional extras, `epubcheck`, and the transcript cache (`--json` for scripts).
+- **`readalign view <proof.html>`**: serve an existing proof report over a Range-capable loopback
+  HTTP server (`--port`, default `0` for a free port; `--no-open`) so audio seeking works cleanly
+  in any browser.
+- **`readalign patch`**: rebuild overlays from an existing `align.json` without re-running ASR:
+  `readalign patch --epub book.epub --audio audio/ --align align.json` (`--out` defaults to
+  `<epub-stem>-patched.epub`; accepts packaging flags including `--granularity`, `--audio-format`,
+  `--highlight-color`, `--highlight-css`, `--accessibility-metadata`, `--preset`, plus `--skip-doc`,
+  `--language`, and `--use-clip-times` when editing `clip_begin`/`clip_end` instead of
+  `start`/`end`).
+- **`readalign proof`**: open the Editorial Studio Proofing & Read-Along Workbench (`proof.html`)
+  alongside `proof-report.json`, `pickups.md`, `pickups.csv`, and DAW markers
+  (`--daw reaper|audition|protools`) in `--out-dir` (defaults to `<epub-stem>-proof` with
+  positional shorthand `readalign proof book.epub audiobook.m4b`). Pass `--open` to serve and view
+  `proof.html` immediately, or `--include-low-confidence` to include low-ASR-confidence guesses in
+  pickup sheets and DAW markers (hidden from exports by default; always kept in
+  `proof-report.json` and toggleable in `proof.html`). Features global token-stream diffing,
+  compound/hyphenation suppression, heading pause suppression, warm light/dark themes, a Read-Along
+  live view, clip/continuous playback transport, keyboard shortcuts, and client-side triage exports.
+- **`readalign batch`**: discover and build pairs from `--library`, `--ebooks` + `--audiobooks`,
+  or `--manifest` into `--out` with `--resume`/`--no-resume`, `--fail-fast`, and `--summary`,
+  forwarding build flags (use bare `--proof-report` for per-book HTML reports).
+- **`readalign watch`**: poll `--in` for settled EPUB + audio pairs (including nested folders) and
+  build them into `--out` (`--poll`, `--settle`, `--once`, `--state`, plus build flags; bare
+  `--proof-report` only).
+- **Document controls**: skip front/back matter with repeatable `--skip-doc PATTERN` (unmatched
+  patterns are reported as warnings), pin chapters to audio tracks or time windows with
+  `--chapters map.json`, and extract text from fixed-layout EPUBs.
+- **Python API**: import `BuildOptions`, `BuildResult`, `PatchOptions`, `ProofOptions`,
+  `build_book`, `check_book`, `patch_book`, `proof_book`, `batch_build`, `diagnose_environment`,
+  and `format_doctor_report` directly from `readalign`.
+- **Docker watch folder**: `Dockerfile` and `docker-compose.yml` run `readalign watch` against
+  `/in`, `/out`, and `/cache`.
+- **Calibre plugin**: see `contrib/calibre-plugin/README.md` for installing the InterfaceAction
+  plugin.
 
 ### Remote audio manifests (`--external-audio-base URL`)
 
@@ -359,8 +457,9 @@ retail reading systems may block remote audio.
   transitions in the same audio file. These are warnings, not failures, because third-party
   books may intentionally omit or replay audio. It counts unique text targets as `sentences`
   and reports `clips` separately; one text target can have several file-local playback clips.
-- Sentence splitting is tuned for English-style punctuation. Other languages align fine but may
-  produce longer or shorter units than a native reader would choose.
+- Sentence splitting supports English, European abbreviations (Spanish, French, German, Italian,
+  and Portuguese), and CJK, Arabic, and Devanagari punctuation. Other scripts with distinct
+  boundary conventions (such as Thai) still align, though units may differ from native breaks.
 
 ## Reader support
 

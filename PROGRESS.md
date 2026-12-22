@@ -1,6 +1,39 @@
 # readalign progress
 
-**Current state: 1.3.3 maintenance pass ready on PR #7.**
+**Current state: 1.7.0 ready for release on `feat/v1.7-roadmap` (PR #14).**
+
+## v1.7 roadmap integration (`feat/v1.7-roadmap`)
+
+- Merged all 5 feature tracks cleanly with zero conflicts:
+  1. `lang-asr`: multilingual sentence splitting and text normalization (optional `num2words`),
+     CJK word-level SMIL spans, MLX Whisper backend (`readalign[mlx]`), and batched faster-whisper
+     inference (`--batch-size`).
+  2. `packaging`: word-level karaoke WebVTT and per-word `align.json` sidecars, dark-mode and
+     custom highlight CSS (`--highlight-color`, `--highlight-css`), EPUB Accessibility 1.1
+     metadata (`--accessibility-metadata`), Apple Books preset (`--preset apple-books`) with
+     automatic AAC `.m4a` transcoding (`--audio-format aac`), and `check --a11y --preset apple-books`.
+  3. `alignment-patch`: repeatable `--skip-doc`, fixed-layout text extraction, `--chapters` JSON
+     chapter map pinning, and `readalign patch` (`--skip-doc`, `--language`, `--use-clip-times`).
+  4. `proofing`: Editorial Studio Proofing & Read-Along Workbench (`build --proof-report`,
+     `readalign proof`) with global token-stream alignment, heading pause suppression, default
+     low-ASR noise filtering (`--include-low-confidence`), Markdown/CSV pickup lists, and
+     Reaper/Audition/Pro Tools DAW markers.
+  5. `ecosystem`: expanded public Python API (`BuildOptions`, `BuildResult`, `PatchOptions`,
+     `ProofOptions`, `build_book`, `check_book`, `patch_book`, `proof_book`, `batch_build`,
+     `diagnose_environment`, `format_doctor_report`), `readalign batch`, `readalign watch`,
+     `Dockerfile` / `docker-compose.yml`, and optional Calibre plugin in `contrib/calibre-plugin/`.
+- Added ergonomic UX and studio polish:
+  - `readalign ui` flush split-pane Studio Workbench with embedded 60fps word-by-word Read-Along
+    preview (snappy 60ms word hold), HTTP 206 Range streaming, sync precision selector, and
+    coverage/skip metrics.
+  - `readalign doctor` (`--json`) environment diagnostics and `readalign view <proof.html>`
+    Range-capable viewer.
+  - Positional `build`/`proof` shorthand, smart output defaults, and `--open`.
+  - Built-in pure-NumPy acoustic speech-onset snapping (`compute_rms_envelope` and
+    `_snap_track_words_to_rms`).
+  - Windows CUDA cuDNN DLL conflict fix for `MMS_FA` / `qwen3` refinement after `ctranslate2`.
+- Verified state for 1.7.0: `488 passed, 1 skipped`, `ruff check .` clean, and Frankenstein 7.5h
+  EPUB validated clean with `epubcheck 5.2.1`.
 
 ## December 5 maintenance pass (1.3.3)
 

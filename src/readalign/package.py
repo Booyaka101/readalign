@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import posixpath
+import re
 import shutil
 import zipfile
 import zlib
@@ -16,6 +17,7 @@ from urllib.parse import quote, unquote, urlsplit
 
 from lxml import etree
 
+from .a11y import PRESETS, append_meta, apply_accessibility_metadata, apply_preset_metadata
 from .align import TimedSentence
 from .audio import AudioTrack
 from .clock import format_clock
@@ -46,12 +48,113 @@ OVERLAY_DIR = "media-overlays"
 ACTIVE_CLASS = "-epub-media-overlay-active"
 PLAYBACK_ACTIVE_CLASS = "-epub-media-overlay-playback-active"
 
-#: Stylesheet injected so the highlight is visible in readers that honour media:active-class.
-ACTIVE_CLASS_CSS = f""".{ACTIVE_CLASS} {{
-\tbackground-color: rgba(255, 224, 96, 0.55);
-\tcolor: inherit;
-}}
-"""
+DEFAULT_LIGHT_HIGHLIGHT = "rgba(255, 224, 96, 0.45)"
+DEFAULT_DARK_HIGHLIGHT = "rgba(96, 165, 250, 0.32)"
+
+
+def _render_highlight_css(light_bg: str, dark_bg: str | None = None) -> str:
+    resolved_dark = light_bg if dark_bg is None else dark_bg
+    return (
+        f".{ACTIVE_CLASS} {{\n"
+        f"\tbackground-color: {light_bg};\n"
+        f"\tcolor: inherit;\n"
+        f"}}\n"
+        f"@media (prefers-color-scheme: dark) {{\n"
+        f"\t.{ACTIVE_CLASS} {{\n"
+        f"\t\tbackground-color: {resolved_dark};\n"
+        f"\t\tcolor: inherit;\n"
+        f"\t}}\n"
+        f"}}\n"
+    )
+
+
+#: Default highlight stylesheet using semi-transparent fills that inherit reader text color.
+ACTIVE_CLASS_CSS = _render_highlight_css(DEFAULT_LIGHT_HIGHLIGHT, DEFAULT_DARK_HIGHLIGHT)
+
+_SAFE_COLOR_RE = re.compile(
+    r"^(?:#(?:[0-9a-fA-F]{3,4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})"
+    r"|[a-zA-Z]{3,32}"
+    r"|(?:rgb|rgba|hsl|hsla|oklch|oklab)\([0-9.,%\s/\-+]{1,80}\))$"
+)
+_UNSAFE_CSS_RE = re.compile(
+    r"</style|<script|\x00|@import\b|(?<![A-Za-z0-9-])url\s*\(|(?<![A-Za-z0-9-])expression\s*\(",
+    re.IGNORECASE,
+)
+
+
+def _has_balanced_braces(css: str) -> bool:
+    """Return True when CSS braces, comments, and quoted strings are balanced."""
+    depth = 0
+    quote: str | None = None
+    in_comment = False
+    index = 0
+    length = len(css)
+    while index < length:
+        ch = css[index]
+        nxt = css[index + 1] if index + 1 < length else ""
+        if in_comment:
+            if ch == "*" and nxt == "/":
+                in_comment = False
+                index += 2
+                continue
+        elif quote is not None:
+            if ch == "\\":
+                index += 2
+                continue
+            if ch == quote:
+                quote = None
+        else:
+            if ch == "/" and nxt == "*":
+                in_comment = True
+                index += 2
+                continue
+            if ch in ("'", '"'):
+                quote = ch
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth < 0:
+                    return False
+        index += 1
+    return depth == 0 and not in_comment and quote is None
+
+
+def _validate_css_color(color: str) -> str:
+    cleaned = color.strip()
+    if not cleaned or not _SAFE_COLOR_RE.fullmatch(cleaned):
+        raise InputError(f"invalid CSS highlight color: {color!r}")
+    return cleaned
+
+
+def build_highlight_css(
+    color: str | None = None,
+    custom_css: str | None = None,
+    *,
+    dark_color: str | None = None,
+) -> str:
+    """Build the injected media-overlay stylesheet with safe color and CSS validation."""
+    if color is not None:
+        safe_light = _validate_css_color(color)
+        safe_dark = _validate_css_color(dark_color) if dark_color is not None else safe_light
+        base = _render_highlight_css(safe_light, safe_dark)
+    else:
+        base = ACTIVE_CLASS_CSS
+
+    if custom_css is None:
+        return base
+    if _UNSAFE_CSS_RE.search(custom_css):
+        raise InputError(
+            "custom highlight CSS contains forbidden markup, directives, or null bytes"
+        )
+    if not _has_balanced_braces(custom_css):
+        raise InputError("custom highlight CSS has unbalanced braces, strings, or comments")
+    stripped = custom_css.strip()
+    if not stripped:
+        return base
+    if color is None and ACTIVE_CLASS in stripped:
+        return stripped + "\n"
+    return base.rstrip() + "\n\n" + stripped + "\n"
 
 _MEDIA_TYPES_BY_SUFFIX = {
     ".mp3": "audio/mpeg",
@@ -165,14 +268,6 @@ def _drop_existing_overlay_metadata(metadata: etree._Element) -> None:
             metadata.remove(element)
 
 
-def _set_meta(metadata: etree._Element, prop: str, value: str, refines: str | None = None) -> None:
-    element = etree.SubElement(metadata, f"{{{OPF_NS}}}meta")
-    element.set("property", prop)
-    if refines:
-        element.set("refines", refines)
-    element.text = value
-
-
 def _links_to(doc, css_path: str) -> list[etree._Element]:
     """The <link> elements in one document that point at ``css_path``."""
     found = []
@@ -234,12 +329,20 @@ def build_output(
     narrator: str | None = None,
     granularity: str = "sentence",
     external_audio_base: str | None = None,
+    highlight_color: str | None = None,
+    highlight_css: str | None = None,
+    accessibility_metadata: bool = False,
+    preset: str | None = None,
 ) -> tuple[Member, dict]:
     """Produce the member-name-to-bytes map of the output EPUB, and a summary of what changed."""
     if granularity not in GRANULARITIES:
         raise InputError(
             f"unknown SMIL granularity '{granularity}': expected one of {', '.join(GRANULARITIES)}"
         )
+    if preset is not None and preset not in PRESETS:
+        raise InputError(f"unknown preset '{preset}': expected one of {', '.join(PRESETS)}")
+    # Validate highlight options before mutating the package document.
+    build_highlight_css(color=highlight_color, custom_css=highlight_css)
     remote_base = (
         validate_external_audio_base(external_audio_base)
         if external_audio_base is not None
@@ -306,9 +409,24 @@ def build_output(
                 media_type,
             )
 
+    effective_color = highlight_color
+    effective_dark_color: str | None = None
+    if preset is not None:
+        preset_info = apply_preset_metadata(package, metadata, preset, narrator=narrator)
+        if highlight_color is None and highlight_css is None:
+            effective_color = preset_info.get("highlight_color")
+            effective_dark_color = preset_info.get("dark_highlight_color")
+    elif accessibility_metadata:
+        apply_accessibility_metadata(metadata, narrator=narrator)
+
+    css_text = build_highlight_css(
+        color=effective_color,
+        custom_css=highlight_css,
+        dark_color=effective_dark_color,
+    )
     css_href = _free_resource_href(package, files, posixpath.join("css", "readalign.css"))
     css_path = package.resolve(css_href)
-    files[css_path] = ACTIVE_CLASS_CSS.encode("utf-8")
+    files[css_path] = css_text.encode("utf-8")
     _inject_stylesheet(package, manifest, css_href, css_path)
 
     overlays: list[tuple[str, float]] = []
@@ -351,12 +469,12 @@ def build_output(
         total += duration
 
     for overlay_id, duration in overlays:
-        _set_meta(metadata, "media:duration", format_clock(duration), refines=f"#{overlay_id}")
-    _set_meta(metadata, "media:duration", format_clock(total))
-    _set_meta(metadata, "media:active-class", ACTIVE_CLASS)
-    _set_meta(metadata, "media:playback-active-class", PLAYBACK_ACTIVE_CLASS)
+        append_meta(metadata, "media:duration", format_clock(duration), refines=f"#{overlay_id}")
+    append_meta(metadata, "media:duration", format_clock(total))
+    append_meta(metadata, "media:active-class", ACTIVE_CLASS)
+    append_meta(metadata, "media:playback-active-class", PLAYBACK_ACTIVE_CLASS)
     if narrator:
-        _set_meta(metadata, "media:narrator", narrator)
+        append_meta(metadata, "media:narrator", narrator)
 
     for doc in package.docs:
         files[doc.zip_path] = doc.serialize()
@@ -372,6 +490,8 @@ def build_output(
         "active_class": ACTIVE_CLASS,
         "granularity": granularity,
         **({"external_audio_base": remote_base} if remote_base is not None else {}),
+        **({"accessibility_metadata": True} if accessibility_metadata or preset else {}),
+        **({"preset": preset} if preset is not None else {}),
     }
     return files, summary
 

@@ -198,3 +198,90 @@ def test_report_names_documents_with_no_overlay(tmp_path):
     payload = report()
     assert payload["documents_without_overlay"] == ["chapter2.xhtml"]
     assert "no overlay" in format_summary(payload)
+
+
+def test_align_json_include_words_defaults_off_and_emits_word_rows(tmp_path):
+    package, result, tracks = prepared(tmp_path)
+    track_map = {track.index: track for track in tracks}
+    doc_hrefs = {index: doc.href for index, doc in enumerate(package.docs)}
+    audio_hrefs = {1: "audio/part001.mp3"}
+
+    default_payload = json.loads(
+        build_align_json(result, track_map, doc_hrefs, audio_hrefs, title=package.title())
+    )
+    assert "words" not in default_payload["alignment"][0]
+
+    word_payload = json.loads(
+        build_align_json(
+            result,
+            track_map,
+            doc_hrefs,
+            audio_hrefs,
+            title=package.title(),
+            include_words=True,
+        )
+    )
+    row = word_payload["alignment"][0]
+    assert "words" in row
+    assert len(row["words"]) == len(result.timed[0].word_timings)
+    assert row["words"]
+    word = row["words"][0]
+    assert set(word) == {"id", "text", "start", "end", "clip_begin", "clip_end", "interpolated"}
+    assert word["id"].startswith(row["id"])
+    assert 0.0 <= word["clip_begin"] <= word["clip_end"]
+
+
+def test_vtt_karaoke_word_timestamps_are_monotonic_and_escaped(tmp_path):
+    import re
+
+    from readalign.align import TimedWord
+
+    _, result, tracks = prepared(tmp_path)
+    tracks[0].offset = 100.0
+    entry = result.timed[0]
+    entry.start += 100.0
+    entry.end += 100.0
+    entry.word_timings = [
+        TimedWord(0, "A&B", entry.start, entry.start + 0.2, 1, False, "ra-1-1-w1"),
+        TimedWord(1, "<ship>", entry.start + 0.2, entry.end, 1, False, "ra-1-1-w2"),
+    ]
+    vtt = build_vtt([entry], tracks[0], "audio/part001.mp3", word_level=True)
+    assert vtt.startswith("WEBVTT")
+    lines = vtt.splitlines()
+    cue_line = lines[6]
+    tags = re.findall(r"<(\d{2}:\d{2}:\d{2}\.\d{3})>", cue_line)
+    assert len(tags) == 2
+    assert tags == sorted(tags)
+    assert "A&amp;B" in cue_line
+    assert "&lt;ship&gt;" in cue_line
+    assert "<ship>" not in cue_line
+
+
+def test_write_sidecars_word_granularity_and_invalid_choice(tmp_path):
+    from readalign.errors import InputError
+
+    package, result, tracks = prepared(tmp_path)
+    doc_hrefs = {index: doc.href for index, doc in enumerate(package.docs)}
+    written = write_sidecars(
+        str(tmp_path / "word-side"),
+        result,
+        tracks,
+        doc_hrefs,
+        {1: "audio/part001.mp3"},
+        granularity="word",
+    )
+    align_path = next(Path(p) for p in written if p.endswith("align.json"))
+    payload = json.loads(align_path.read_text(encoding="utf-8"))
+    assert "words" in payload["alignment"][0]
+    vtt_path = next(Path(p) for p in written if p.endswith("chapter1.vtt"))
+    assert "<00:00:" in vtt_path.read_text(encoding="utf-8")
+
+    with pytest.raises(InputError, match="granularity"):
+        write_sidecars(
+            str(tmp_path / "bad-side"),
+            result,
+            tracks,
+            doc_hrefs,
+            {1: "audio/part001.mp3"},
+            granularity="paragraph",
+        )

@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "readalign"
-version = "1.6.0"
+version = "1.7.0"
 description = "Turn an audiobook and the matching ebook you own into one EPUB 3 with Media Overlays."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -47,6 +47,12 @@ refine = [
 qwen3 = [
     "torch>=2.1",
     "qwen-asr>=0.0.6",
+]
+mlx = [
+    "mlx-whisper>=0.4",
+]
+multilingual = [
+    "num2words>=0.5",
 ]
 dev = [
     "pytest>=8.0",

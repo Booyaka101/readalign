@@ -12,8 +12,11 @@ weights are never downloaded otherwise.
 
 from __future__ import annotations
 
+import contextlib
 import difflib
 import math
+import os
+import sys
 from typing import Any
 
 import numpy as np
@@ -89,6 +92,34 @@ QWEN3_LANGUAGE_MAP = {
     "es": "Spanish",
     "spa": "Spanish",
     "spanish": "Spanish",
+    "ar": "Arabic",
+    "ara": "Arabic",
+    "arabic": "Arabic",
+    "nl": "Dutch",
+    "nld": "Dutch",
+    "dut": "Dutch",
+    "dutch": "Dutch",
+    "pl": "Polish",
+    "pol": "Polish",
+    "polish": "Polish",
+    "tr": "Turkish",
+    "tur": "Turkish",
+    "turkish": "Turkish",
+    "sv": "Swedish",
+    "swe": "Swedish",
+    "swedish": "Swedish",
+    "hi": "Hindi",
+    "hin": "Hindi",
+    "hindi": "Hindi",
+    "id": "Indonesian",
+    "ind": "Indonesian",
+    "indonesian": "Indonesian",
+    "vi": "Vietnamese",
+    "vie": "Vietnamese",
+    "vietnamese": "Vietnamese",
+    "th": "Thai",
+    "tha": "Thai",
+    "thai": "Thai",
 }
 
 
@@ -226,14 +257,17 @@ def _chunks(entries: list[TimedSentence]) -> list[list[TimedSentence]]:
 
 
 def _transcript(
-    entries: list[TimedSentence], vocabulary: set[str]
+    entries: list[TimedSentence],
+    vocabulary: set[str],
+    *,
+    language: str | None = None,
 ) -> tuple[list[str], list[tuple[int, int]], list[int]]:
     """Flatten the chunk's sentences into MMS aligner words with sentence spans and word indices."""
     words: list[str] = []
     spans: list[tuple[int, int]] = []
     word_origins: list[int] = []
     for entry in entries:
-        tokens, origins = tokenize_words(entry.sentence.words)
+        tokens, origins = tokenize_words(entry.sentence.words, language=language)
         start = len(words)
         for token, word_idx in zip(tokens, origins, strict=True):
             cleaned = "".join(character for character in token if character in vocabulary)
@@ -249,13 +283,15 @@ def _map_qwen3_to_chunk(
     aligned: list[tuple[str, float, float]],
     origin: float,
     tracks: list[AudioTrack],
+    *,
+    language: str | None = None,
 ) -> tuple[int, float]:
     """Match Qwen3 word timestamps back to the chunk's sentences and update boundaries."""
     book_tokens: list[str] = []
     book_word_indices: list[int] = []
     sentence_spans: list[tuple[int, int]] = []
     for entry in chunk:
-        tokens, origins = tokenize_words(entry.sentence.words)
+        tokens, origins = tokenize_words(entry.sentence.words, language=language)
         start = len(book_tokens)
         book_tokens.extend(tokens)
         book_word_indices.extend(origins)
@@ -264,7 +300,9 @@ def _map_qwen3_to_chunk(
     if not book_tokens or not aligned:
         return 0, 0.0
 
-    aligned_tokens, aligned_origins = tokenize_words([item[0] for item in aligned])
+    aligned_tokens, aligned_origins = tokenize_words(
+        [item[0] for item in aligned], language=language
+    )
     if not aligned_tokens:
         return 0, 0.0
 
@@ -314,11 +352,52 @@ def _map_qwen3_to_chunk(
     return adjusted, total_shift
 
 
+def _enforce_refined_monotonic(entries: list[TimedSentence], tracks: list[AudioTrack]) -> None:
+    """Keep refined bounds monotonic globally, or per document for out-of-order chapter maps."""
+    out_of_order = False
+    by_doc: dict[int, list[TimedSentence]] = {}
+    prev_doc: int | None = None
+    prev_start: float | None = None
+    for entry in entries:
+        by_doc.setdefault(entry.sentence.doc_index, []).append(entry)
+        if (
+            prev_doc is not None
+            and entry.sentence.doc_index != prev_doc
+            and prev_start is not None
+            and entry.start < prev_start - 0.01
+        ):
+            out_of_order = True
+        prev_doc = entry.sentence.doc_index
+        prev_start = entry.start
+    if out_of_order:
+        for doc_entries in by_doc.values():
+            enforce_monotonic(doc_entries, tracks, record_drift=False)
+    else:
+        enforce_monotonic(entries, tracks, record_drift=False)
+
+
+def _safe_torch_inference_context(torch_module: Any | None, resolved_device: str):
+    """Disable cuDNN on Windows CUDA when ctranslate2 is already loaded to avoid DLL clash."""
+    if (
+        torch_module is not None
+        and os.name == "nt"
+        and resolved_device == "cuda"
+        and "ctranslate2" in sys.modules
+    ):
+        backends = getattr(torch_module, "backends", None)
+        cudnn = getattr(backends, "cudnn", None)
+        flags = getattr(cudnn, "flags", None)
+        if callable(flags):
+            return flags(enabled=False)
+    return contextlib.nullcontext()
+
+
 def _refine_mms(
     result: AlignmentResult,
     tracks: list[AudioTrack],
     *,
     device: str,
+    language: str | None = None,
     log,
 ) -> dict:
     torch, bundle, model, resolved = _load_bundle(device)
@@ -341,7 +420,7 @@ def _refine_mms(
         if not entries:
             continue
         for chunk in _chunks(entries):
-            words, spans, word_origins = _transcript(chunk, vocabulary)
+            words, spans, word_origins = _transcript(chunk, vocabulary, language=language)
             if not words:
                 continue
             begin = max(0.0, chunk[0].start - track.offset - PAD_SECONDS)
@@ -353,7 +432,7 @@ def _refine_mms(
                 continue
             waveform = torch.from_numpy(samples).unsqueeze(0).to(resolved)
             try:
-                with torch.inference_mode():
+                with torch.inference_mode(), _safe_torch_inference_context(torch, resolved):
                     emission, _ = model(waveform)
                     token_spans = aligner(emission[0], tokenizer(words))
             except Exception as exc:
@@ -389,7 +468,7 @@ def _refine_mms(
                 )
                 adjusted += 1
 
-    enforce_monotonic(result.timed, tracks, record_drift=False)
+    _enforce_refined_monotonic(result.timed, tracks)
     skipped = f", {failed} chunk(s) skipped" if failed else ""
     log(f"  refined {adjusted} sentence boundaries{skipped}")
     return {
@@ -441,24 +520,27 @@ def _refine_qwen3(
             if samples.size < SAMPLE_RATE // 10:
                 continue
             try:
-                aligned = align_words_qwen3(
-                    model,
-                    samples,
-                    SAMPLE_RATE,
-                    chunk_text,
-                    language=resolved_lang,
-                )
+                with _safe_torch_inference_context(sys.modules.get("torch"), resolved):
+                    aligned = align_words_qwen3(
+                        model,
+                        samples,
+                        SAMPLE_RATE,
+                        chunk_text,
+                        language=resolved_lang,
+                    )
             except Exception as exc:
                 failed += 1
                 if failed == 1:
                     log(f"  warning: the refiner failed on one chunk and was skipped: {exc}")
                 continue
             origin = begin + track.offset
-            chunk_adjusted, chunk_shift = _map_qwen3_to_chunk(chunk, aligned, origin, tracks)
+            chunk_adjusted, chunk_shift = _map_qwen3_to_chunk(
+                chunk, aligned, origin, tracks, language=language
+            )
             adjusted += chunk_adjusted
             total_shift += chunk_shift
 
-    enforce_monotonic(result.timed, tracks, record_drift=False)
+    _enforce_refined_monotonic(result.timed, tracks)
     skipped = f", {failed} chunk(s) skipped" if failed else ""
     log(f"  refined {adjusted} sentence boundaries{skipped}")
     return {
@@ -485,7 +567,7 @@ def refine(
 ) -> dict:
     """Replace Whisper's sentence and word boundaries with forced-aligned ones."""
     if aligner == "mms":
-        return _refine_mms(result, tracks, device=device, log=log)
+        return _refine_mms(result, tracks, device=device, language=language, log=log)
     if aligner == "qwen3":
         return _refine_qwen3(
             result,

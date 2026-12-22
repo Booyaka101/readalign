@@ -720,3 +720,124 @@ def test_word_granularity_combined_with_external_audio_passes_check(aligned, tmp
     assert findings["warnings"] == []
     total_words = sum(len(entry.sentence.words) for entry in result.timed)
     assert findings["clips"] == total_words
+
+
+def test_default_highlight_css_includes_dark_mode_rule():
+    from readalign.package import (
+        ACTIVE_CLASS_CSS,
+        DEFAULT_DARK_HIGHLIGHT,
+        DEFAULT_LIGHT_HIGHLIGHT,
+        build_highlight_css,
+    )
+
+    assert "@media (prefers-color-scheme: dark)" in ACTIVE_CLASS_CSS
+    assert f".{ACTIVE_CLASS}" in ACTIVE_CLASS_CSS
+    assert f"background-color: {DEFAULT_LIGHT_HIGHLIGHT};" in ACTIVE_CLASS_CSS
+    assert f"background-color: {DEFAULT_DARK_HIGHLIGHT};" in ACTIVE_CLASS_CSS
+    assert "color: inherit;" in ACTIVE_CLASS_CSS
+    assert "#111111" not in ACTIVE_CLASS_CSS
+    assert build_highlight_css() == ACTIVE_CLASS_CSS
+
+
+@pytest.mark.parametrize(
+    "color",
+    ["#ffe066", "#abc", "gold", "rgba(255, 224, 96, 0.5)", "hsl(48 100% 70% / 0.5)"],
+)
+def test_build_highlight_css_accepts_safe_colors(color):
+    from readalign.package import build_highlight_css
+
+    css = build_highlight_css(color=color)
+    assert css.count(f"background-color: {color};") == 2
+    assert "#2b4c7e" not in css
+    assert "#111111" not in css
+    assert "color: inherit;" in css
+    assert "@media (prefers-color-scheme: dark)" in css
+
+
+@pytest.mark.parametrize(
+    "bad_color",
+    [
+        "",
+        "red; } body { display: none",
+        "yellow{color:red}",
+        "</style><script>alert(1)</script>",
+        "url(https://evil.example/x.png)",
+        "red !important",
+        "red\ncolor: blue",
+    ],
+)
+def test_build_highlight_css_rejects_injection_colors(bad_color):
+    from readalign.package import build_highlight_css
+
+    with pytest.raises(InputError):
+        build_highlight_css(color=bad_color)
+
+
+def test_build_highlight_css_custom_css_and_injection_guard():
+    from readalign.package import build_highlight_css
+
+    custom = f".{ACTIVE_CLASS} {{ border-bottom: 2px solid #0055aa; }}"
+    assert build_highlight_css(custom_css=custom) == custom + "\n"
+    combined = build_highlight_css(color="#ffe066", custom_css="p { line-height: 1.5; }")
+    assert "background-color: #ffe066;" in combined
+    assert "p { line-height: 1.5; }" in combined
+    commented = f".{ACTIVE_CLASS} {{ content: '}}'; /* {{ */ }}"
+    assert build_highlight_css(custom_css=commented) == commented + "\n"
+    with pytest.raises(InputError):
+        build_highlight_css(custom_css="</style><script>alert(1)</script>")
+
+
+@pytest.mark.parametrize(
+    "bad_css",
+    [
+        "@import url('https://evil.example/a.css');",
+        "@IMPORT 'https://evil.example/a.css';",
+        "body { background: url(javascript:alert(1)); }",
+        "body { background: url (https://evil.example/bg.png); }",
+        "p { width: expression(alert(1)); }",
+        "</style><script>alert(1)</script>",
+        "<script>alert(1)</script>",
+        "p { color: red; }\x00",
+        "p { color: red; } } body { display: none; }",
+        "p { color: red;",
+        "p { content: 'unclosed; }",
+        "p { color: red; } /* unclosed",
+    ],
+)
+def test_build_highlight_css_rejects_unsafe_custom_css(bad_css):
+    from readalign.package import build_highlight_css
+
+    with pytest.raises(InputError):
+        build_highlight_css(custom_css=bad_css)
+
+
+def test_build_output_wires_highlight_accessibility_and_preset(aligned):
+    package, _, tracks, entries = aligned
+    files, summary = build_output(
+        package,
+        entries,
+        tracks,
+        narrator="Jane Doe",
+        highlight_color="#ffd54f",
+        accessibility_metadata=True,
+    )
+    assert summary["accessibility_metadata"] is True
+    assert "preset" not in summary
+    css = files["EPUB/css/readalign.css"].decode("utf-8")
+    assert "background-color: #ffd54f;" in css
+    opf = etree.fromstring(files[package.opf_path])
+    metas = {
+        (meta.get("property"), (meta.text or "").strip())
+        for meta in opf.iter(f"{{{OPF_NS}}}meta")
+    }
+    assert ("schema:accessibilityFeature", "synchronizedAudioText") in metas
+    assert ("schema:accessMode", "textual") in metas
+    assert ("schema:accessMode", "auditory") in metas
+    assert ("schema:accessModeSufficient", "textual") in metas
+    assert ("schema:accessModeSufficient", "textual,auditory") in metas
+
+    # Passing an invalid color or preset fails before mutating output.
+    with pytest.raises(InputError):
+        build_output(package, entries, tracks, highlight_color="red;}")
+    with pytest.raises(InputError):
+        build_output(package, entries, tracks, preset="unknown-reader")
