@@ -1,0 +1,52 @@
+{
+  "title": "readalign",
+  "repo_slug": "readalign",
+  "category": "AUDIO / EPUB",
+  "meta_right": "v1.7.0 · PYTHON 3.11+ · MIT",
+  "tagline": "Turn an audiobook and matching ebook you own into one conformant EPUB 3 with Media Overlays.",
+  "schematic": "audio",
+  "status": "ok",
+  "metrics": [
+    ["RUNTIME", "100% Local"],
+    ["OUTPUT", "EPUB 3.3 + SMIL"],
+    ["ASR", "Whisper / MLX"],
+    ["VALIDATION", "epubcheck 5.2"]
+  ],
+  "buttons": [
+    { "label": "INSTALL ON PYPI", "primary": true },
+    { "label": "RELEASE v1.7.0", "primary": false },
+    { "label": "SPONSOR", "primary": false }
+  ],
+  "pipeline": [
+    { "title": "Ingest", "lines": ["EPUB 2/3 + Audio", "ffprobe stream-copy"] },
+    { "title": "Transcribe", "lines": ["faster-whisper / MLX", "SHA-256 cached"] },
+    { "title": "Align", "lines": ["Unique n-gram chains", "Opt. Qwen3 / MMS"], "accent": true },
+    { "title": "Package", "lines": ["XHTML5 spans + SMIL", "OCF stored audio"] },
+    { "title": "Verify", "lines": ["epubcheck 5.2", "Report + VTT + Proof"] }
+  ],
+  "telemetry_chart": {
+    "subtitle": "AESOP + FRANKENSTEIN (7.5 H)",
+    "rows": [
+      { "label": "Aesop (CPU tiny.en)", "pct": 0.90, "value": "35.8x RT · 3.3s", "tone": "accent" },
+      { "label": "Frankenstein (RTX 4090)", "pct": 0.94, "value": "37.4x RT · 12.0m", "tone": "accent" },
+      { "label": "Sentences Timed", "pct": 0.955, "value": "95.5% · 3,250 / 3,403", "tone": "forest" },
+      { "label": "Token Match Rate", "pct": 0.94, "value": "94.0% · 0.00s p95", "tone": "forest" }
+    ]
+  },
+  "demo": {
+    "title": "readalign · bash",
+    "lines": [
+      { "kind": "cmd", "text": "readalign build examples/aesop/aesop-two-fables.epub examples/aesop/aesop-section-37.mp3 --device cpu" },
+      { "kind": "dim", "text": "reading examples/aesop/aesop-two-fables.epub  (2 docs, 18 sentences)" },
+      { "kind": "out", "text": "preparing [1/1] aesop-section-37.mp3 -> stream copy" },
+      { "kind": "out", "text": "transcribing 'tiny.en' on cpu (int8)  298 words in 3.3s (35.8x realtime)" },
+      { "kind": "out", "text": "aligning 245 book tokens against 300 spoken tokens" },
+      { "kind": "ok", "text": "wrote aligned.epub (0.9 MB, 2 overlays, 0:01:11.640) + 3 sidecars" },
+      { "kind": "ok", "text": "sentences 18/18 (100.0%)  token match 95.1%  drift max 0.00s  p95 0.00s" }
+    ]
+  },
+  "telemetry": {
+    "github_release": true,
+    "pypi": "readalign"
+  }
+}

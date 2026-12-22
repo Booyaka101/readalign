@@ -5,17 +5,24 @@
 </picture>
 
 <p align="center">
+  <a href="https://pypi.org/project/readalign/"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/btn-1-dark.svg"><img alt="Install on PyPI" src=".github/assets/btn-1-light.svg" height="34"></picture></a>
+  &nbsp;
+  <a href="https://github.com/Booyaka101/readalign/releases/latest"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/btn-2-dark.svg"><img alt="Latest release" src=".github/assets/btn-2-light.svg" height="34"></picture></a>
+  &nbsp;
+  <a href="https://github.com/sponsors/Booyaka101"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/btn-3-dark.svg"><img alt="Sponsor" src=".github/assets/btn-3-light.svg" height="34"></picture></a>
+</p>
+
+<p align="center">
   <a href="https://github.com/Booyaka101/readalign/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/Booyaka101/readalign/ci.yml?branch=main&style=flat-square&labelColor=181816&color=1f6f4a"></a>
   <a href="https://pypi.org/project/readalign/"><img alt="PyPI" src="https://img.shields.io/pypi/v/readalign?style=flat-square&labelColor=181816&color=c24d2c"></a>
   <a href="https://pypi.org/project/readalign/"><img alt="Python" src="https://img.shields.io/pypi/pyversions/readalign?style=flat-square&labelColor=181816&color=5c5a54"></a>
-  <a href="https://github.com/Booyaka101/readalign/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/Booyaka101/readalign?style=flat-square&labelColor=181816&color=5c5a54"></a>
   <a href="./LICENSE"><img alt="License" src="https://img.shields.io/badge/license-MIT-5c5a54?style=flat-square&labelColor=181816"></a>
 </p>
 
 <p align="center">
   <a href="#quick-start">Quick Start</a> &nbsp;&middot;&nbsp;
-  <a href="#what-it-produces">Outputs</a> &nbsp;&middot;&nbsp;
   <a href="#pipeline">Pipeline</a> &nbsp;&middot;&nbsp;
+  <a href="#telemetry">Telemetry</a> &nbsp;&middot;&nbsp;
   <a href="#commands">Commands</a> &nbsp;&middot;&nbsp;
   <a href="#reference-and-deep-dives">Reference</a> &nbsp;&middot;&nbsp;
   <a href="#support-and-licence">Support</a>
@@ -25,6 +32,18 @@ Turn an audiobook you own and the matching ebook you own into a single EPUB 3 wi
 
 > [!IMPORTANT]
 > **100% local, DRM-free only.** There is no account, no API key, and no upload. The only network access is the one-time download of the speech model. Requires Python 3.11+ plus `ffmpeg` and `ffprobe` on `PATH` ([ffmpeg.org/download.html](https://ffmpeg.org/download.html)); readalign shells out to them and does not vendor a copy.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/demo-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset=".github/assets/demo-light.svg">
+  <img alt="readalign terminal replay on bundled Aesop sample" src=".github/assets/demo-light.svg" width="100%">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/divider-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset=".github/assets/divider-light.svg">
+  <img alt="" src=".github/assets/divider-light.svg" width="100%">
+</picture>
 
 ## Quick Start
 
@@ -53,17 +72,19 @@ The explicit flag syntax (`readalign build --audio audiobook/ --epub book.epub -
 | **`readalign-report.json`** | Coverage, drift, per-document statistics, which documents got no overlay, and which regions never matched, each quoted with a short excerpt of the book's own words so a bad match is obvious without opening the JSON. |
 | **Sidecars (`<name>-sidecars/`)** | One WebVTT file per chapter and audio file, plus `align.json` with every sentence's id, clip times, confidence, and text. Reruns clear previous `.vtt` and `align.json` files so nothing stale stays behind. Disable with `--no-sidecars`. |
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/divider-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset=".github/assets/divider-light.svg">
+  <img alt="" src=".github/assets/divider-light.svg" width="100%">
+</picture>
+
 ## Pipeline
 
-```mermaid
-flowchart LR
-    A["EPUB 2/3 + Audio"] --> B["ffprobe + Stream Copy / Transcode"]
-    B --> C["faster-whisper / MLX (Cached SHA-256)"]
-    C --> D["Normalise Tokens + Unique n-gram Anchors"]
-    D --> E["Optional Refine: Qwen3 / MMS_FA"]
-    E --> F["XHTML5 Spans + Nested SMIL Overlays"]
-    F --> G["EPUB 3.3 + Report + VTT / align.json"]
-```
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/pipeline-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset=".github/assets/pipeline-light.svg">
+  <img alt="readalign 5-stage alignment pipeline" src=".github/assets/pipeline-light.svg" width="100%">
+</picture>
 
 1. **ffprobe** reads every audio file. FLAC, WAV, ALAC, and WMA are transcoded to AAC because EPUB 3 only accepts MP3, MP4 audio, and Opus; MP3, M4A/M4B, and Opus are stream-copied with no re-encoding.
 2. **faster-whisper** (or MLX on Apple Silicon) transcribes with word timestamps. Transcripts are cached per file, keyed by a streamed SHA-256 of the prepared audio, chapter boundaries, and recogniser settings. A second run skips transcription while still preparing and hashing the audio. Older cache keys are invalidated once; malformed entries are ignored and rebuilt.
@@ -72,6 +93,20 @@ flowchart LR
 5. XHTML is rewritten so each sentence is wrapped in `<span id="ra-1-7">`. Existing ids are never touched, and sentence boundaries inside `<em>` or `<a>` are split without changing a character of text.
 6. Overlay `seq` elements mirror the document's nesting. Footnotes, endnotes, page numbers, sidebars, and annotations keep their `epub:type`, and tables, lists, and figures nest the same way.
 7. Overlays, manifest items, and metadata go into the package document, written mimetype-first and uncompressed as OCF requires.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/divider-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset=".github/assets/divider-light.svg">
+  <img alt="" src=".github/assets/divider-light.svg" width="100%">
+</picture>
+
+## Telemetry
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/metrics-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset=".github/assets/metrics-light.svg">
+  <img alt="readalign measured throughput and accuracy metrics" src=".github/assets/metrics-light.svg" width="100%">
+</picture>
 
 ## Commands
 
@@ -86,6 +121,26 @@ flowchart LR
 | `readalign batch` | Discover and build multiple book pairs from `--library`, `--ebooks`/`--audiobooks`, or `--manifest` |
 | `readalign watch` | Poll `--in` for settled EPUB + audio pairs and build them into `--out` |
 | `readalign doctor` | Diagnose Python, `ffmpeg`/`ffprobe`, CUDA/MLX/CPU, extras, `epubcheck`, and cache (`--json` supported) |
+
+### Proof Workbench Shortcuts (`readalign proof` / `readalign ui`)
+
+| Action | Keys |
+| --- | --- |
+| Play / Pause | <kbd>Space</kbd> |
+| Next / Previous issue | <kbd>J</kbd> / <kbd>K</kbd> |
+| Replay active clip | <kbd>R</kbd> |
+| Toggle Pickup / Dismiss | <kbd>P</kbd> / <kbd>D</kbd> |
+| Edit note | <kbd>N</kbd> |
+| Nudge -2s / +2s | <kbd>[</kbd> / <kbd>]</kbd> |
+| Search issues | <kbd>/</kbd> |
+| Switch tabs | <kbd>1</kbd> / <kbd>2</kbd> |
+| Toggle shortcuts help | <kbd>?</kbd> |
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/divider-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset=".github/assets/divider-light.svg">
+  <img alt="" src=".github/assets/divider-light.svg" width="100%">
+</picture>
 
 ## Reference and Deep Dives
 
@@ -301,6 +356,8 @@ Drift is how far a sentence's start could be wrong, in seconds:
 - A sentence whose start had to be pushed forward to keep the overlay in order carries the distance it was pushed, flagging text matched to the wrong occurrence of itself.
 
 `--drift-threshold` (default `2.5s`) gates the maximum, not the average. The EPUB is always written; exceeding the threshold changes the exit code to `3`.
+
+$$\max_i \, \Delta_i \le \tau_{\text{drift}} \qquad \text{and} \qquad \frac{|T_{\text{matched}}|}{|T_{\text{book}}|} \ge \theta_{\text{match}}$$
 
 For batch builds, `--min-token-match 0.9` requires at least 90% of the ebook's normalised tokens to match the narration (defaults to `0`, disabled). A failed gate exits `5` while keeping the EPUB, report, and enabled sidecars. The report's `token_match_gate` records the threshold and verdict using the unrounded match fraction. Unnarrated front matter and abridgements lower this score. Drift and epubcheck failures take precedence over this gate when more than one check fails.
 
