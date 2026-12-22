@@ -626,17 +626,64 @@ def test_analyze_narration_min_confidence_and_low_asr_tags(tmp_path):
     assert omission["asr_confidence"] is None
     assert omission["low_asr_confidence"] is False
 
+    # Default exports exclude low-ASR-confidence guesses while staying transparent.
     md = export_pickups_markdown(analysis)
-    assert "Low ASR conf." in md
+    assert "2 low-confidence ASR guesses filtered out" in md
+    assert "clouds" in md and "loudly" in md
+    assert "boat" not in md and "extra" not in md
+
     csv_text = export_pickups_csv(analysis)
     rows = list(csv.DictReader(io.StringIO(csv_text)))
-    assert any(r["low_asr_confidence"] == "Low ASR conf." for r in rows)
+    assert len(rows) == 2
+    assert all(r["low_asr_confidence"] == "" for r in rows)
+
     aud = export_daw_markers(analysis, daw="audition")
-    assert "Low ASR conf." in aud
+    assert "Low ASR conf." not in aud
+    assert len(aud.strip().splitlines()) == 3
+
+    # Opting in via include_low_confidence=True restores all issues in exports.
+    md_all = export_pickups_markdown(analysis, include_low_confidence=True)
+    assert "Low ASR conf." in md_all
+    assert "boat" in md_all and "extra" in md_all
+
+    csv_all = export_pickups_csv(analysis, include_low_confidence=True)
+    rows_all = list(csv.DictReader(io.StringIO(csv_all)))
+    assert len(rows_all) == 4
+    assert any(r["low_asr_confidence"] == "Low ASR conf." for r in rows_all)
+
+    aud_all = export_daw_markers(analysis, daw="audition", include_low_confidence=True)
+    assert "Low ASR conf." in aud_all
+    assert len(aud_all.strip().splitlines()) == 5
+
+    # Bundle keeps all issues in JSON & HTML, filters low-ASR from pickups & DAW markers by default.
+    bundle_default = write_proof_bundle(
+        str(tmp_path / "bundle-default"), analysis, daw="audition"
+    )
+    json_default = json.loads(Path(bundle_default["json"]).read_text(encoding="utf-8"))
+    assert len(json_default["analysis"]["issues"]) == 4
+    csv_default_text = Path(bundle_default["csv"]).read_text(encoding="utf-8")
+    csv_default_rows = list(csv.DictReader(io.StringIO(csv_default_text)))
+    assert len(csv_default_rows) == 2
+    assert "filtered out" in Path(bundle_default["markdown"]).read_text(encoding="utf-8")
+    assert "Low ASR conf." not in Path(bundle_default["markers"]).read_text(encoding="utf-8")
+    bundle_html = Path(bundle_default["html"]).read_text(encoding="utf-8")
+    assert 'data-low-asr="true"' in bundle_html
+    assert 'id="hide-low-asr" checked' in bundle_html
+
+    bundle_all = write_proof_bundle(
+        str(tmp_path / "bundle-all"),
+        analysis,
+        daw="audition",
+        include_low_confidence=True,
+    )
+    csv_all_rows = list(csv.DictReader(io.StringIO(Path(bundle_all["csv"]).read_text("utf-8"))))
+    assert len(csv_all_rows) == 4
+    assert "Low ASR conf." in Path(bundle_all["markers"]).read_text(encoding="utf-8")
+
     html_text = build_proof_html(_report(tmp_path, package, result, tracks), analysis["issues"])
     assert "Low ASR conf." in html_text
     assert 'data-low-asr="true"' in html_text
-    assert 'id="hide-low-asr"' in html_text
+    assert 'id="hide-low-asr" checked' in html_text
 
 
 def test_split_track_source_offset_consistency_and_pause_boundaries(tmp_path):
@@ -870,6 +917,138 @@ def test_proof_html_theme_toggle_triage_and_exports_syntax_valid(tmp_path):
         script_match = re.search(r"<script>(.*?)</script>", page, re.DOTALL)
         assert script_match is not None
         js_file = tmp_path / "studio-check.js"
+        js_file.write_text(script_match.group(1), encoding="utf-8")
+        proc = subprocess.run([node, "--check", str(js_file)], capture_output=True, text=True)
+        assert proc.returncode == 0, proc.stderr
+
+
+def test_analyze_narration_suppresses_long_pause_after_heading(tmp_path):
+    epub_path = build_epub(
+        str(tmp_path / "heading_pause.epub"),
+        chapters=[
+            (
+                "Fables",
+                "<h1>The Fox and the Crow</h1>"
+                "<p>A fox once saw a crow with cheese.</p>"
+                "<h2>The Moral</h2>"
+                "<p>Do not trust flatterers in the woods.</p>",
+            )
+        ],
+    )
+    package = load_epub(epub_path)
+    sentences = [s for doc in package.docs for s in doc.sentences]
+    assert [s.is_heading for s in sentences] == [True, False, True, False]
+
+    words: list[Word] = []
+    t = 0.5
+    for s_idx, sent in enumerate(sentences):
+        for w_idx, tok in enumerate(sent.words):
+            if s_idx == 3 and w_idx == 3:
+                # 3.6s mid-paragraph pause MUST still be flagged.
+                t += 3.6
+            words.append(Word(tok, t, t + 0.3, 0.96))
+            t += 0.35
+        if sent.is_heading:
+            # 3.2s pause after <h1> and <h2> is normal pacing and must NOT be flagged.
+            t += 3.2
+        else:
+            t += 0.4
+
+    tracks = make_tracks([t + 2.0])
+    result = align(sentences, words, tracks, log=lambda *_: None)
+    analysis = analyze_narration(
+        sentences,
+        words,
+        result,
+        tracks,
+        long_pause_seconds=2.5,
+        doc_hrefs={0: package.docs[0].href},
+    )
+    pauses = [it for it in analysis["issues"] if it["kind"] == "long_pause"]
+    assert len(pauses) == 1
+    assert pauses[0]["sentence_id"] == sentences[3].fragment_id
+
+
+def test_proof_html_all_low_asr_empty_state_and_markdown_notice(tmp_path):
+    package, _, _, tracks, result = _prepared(tmp_path)
+    report = _report(tmp_path, package, result, tracks)
+    low_only_issues = [
+        {
+            "id": "P-0001",
+            "kind": "substitution",
+            "document": "chapter1.xhtml",
+            "sentence_id": "ra-1-1",
+            "track_index": 1,
+            "audio_file": "part001.mp3",
+            "book_time": 1.0,
+            "track_time": 1.0,
+            "duration": 0.4,
+            "book_text": "harbour",
+            "spoken_text": "arbor",
+            "context": "The ship left the harbour.",
+            "asr_confidence": 0.31,
+            "low_asr_confidence": True,
+        },
+        {
+            "id": "P-0002",
+            "kind": "insertion",
+            "document": "chapter1.xhtml",
+            "sentence_id": "ra-1-2",
+            "track_index": 1,
+            "audio_file": "part001.mp3",
+            "book_time": 5.0,
+            "track_time": 5.0,
+            "duration": 0.3,
+            "book_text": "",
+            "spoken_text": "uh",
+            "context": "Dawn broke early.",
+            "asr_confidence": 0.18,
+            "low_asr_confidence": True,
+        },
+    ]
+    page = build_proof_html(report, low_only_issues, audio_sources={1: "audio/p1.mp3"})
+    assert 'id="hide-low-asr" checked' in page
+    assert 'class="issue-list hidden" id="issue-list"' in page
+    assert 'class="empty" id="filter-empty"' in page
+    assert "All 2 flagged items are low-confidence ASR guesses (likely transcriber noise)." in page
+    assert "Uncheck 'Hide low-ASR noise' above to inspect them" in page
+    assert "\u2014" not in page
+    assert "#0f172a" not in page.lower() and "#1e293b" not in page.lower()
+
+    # When there are no low-ASR issues, the checkbox is not checked by default.
+    high_only = [{**low_only_issues[0], "asr_confidence": 0.94, "low_asr_confidence": False}]
+    clean_page = build_proof_html(report, high_only)
+    assert 'id="hide-low-asr" checked' not in clean_page
+    assert 'id="hide-low-asr">' in clean_page
+
+    # Markdown export reports the filtered-out count cleanly when all issues are low-ASR.
+    analysis = {
+        "version": 1,
+        "summary": {
+            "total_issues": 2,
+            "omission": 0,
+            "insertion": 1,
+            "substitution": 1,
+            "long_pause": 0,
+            "low_asr_confidence": 2,
+            "sentences_checked": 2,
+            "skipped_sentences": 0,
+            "long_pause_seconds": 2.5,
+            "min_confidence": 0.75,
+        },
+        "issues": low_only_issues,
+        "tracks": [],
+    }
+    md = export_pickups_markdown(analysis)
+    assert "No high-confidence narration discrepancies detected" in md
+    assert "2 low-confidence ASR guesses filtered out" in md
+    assert "P-0001" not in md and "P-0002" not in md
+
+    node = shutil.which("node")
+    if node:
+        script_match = re.search(r"<script>(.*?)</script>", page, re.DOTALL)
+        assert script_match is not None
+        js_file = tmp_path / "low-asr-check.js"
         js_file.write_text(script_match.group(1), encoding="utf-8")
         proc = subprocess.run([node, "--check", str(js_file)], capture_output=True, text=True)
         assert proc.returncode == 0, proc.stderr

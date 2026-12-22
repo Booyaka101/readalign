@@ -579,7 +579,8 @@ def analyze_narration(
 
     Aligns the narrated book and ASR token streams globally to avoid sentence-boundary
     bucketing artifacts, suppresses compound/hyphenation spacing noise, tracks ASR word
-    confidence against ``min_confidence``, and skips cross-file and cross-chapter pauses.
+    confidence against ``min_confidence``, and skips pauses after headings as well as
+    cross-file and cross-chapter pauses.
     """
     ordered_tracks = sorted(tracks, key=lambda item: (item.offset, item.index))
     track_by_index = {track.index: track for track in ordered_tracks}
@@ -716,6 +717,8 @@ def analyze_narration(
         next_owner = timed_sorted[word_owners[idx + 1]]
         if prev_owner.sentence.doc_index != next_owner.sentence.doc_index:
             continue
+        if getattr(prev_owner.sentence, "is_heading", False):
+            continue
         prev_track = _track_for(ordered_tracks, prev_w.end)
         next_track = _track_for(ordered_tracks, next_w.start)
         if _track_source_key(prev_track) != _track_source_key(next_track):
@@ -777,30 +780,81 @@ def _format_asr_conf_label(issue: dict) -> str:
     return pct
 
 
-def export_pickups_markdown(analysis: dict) -> str:
+def _filter_export_issues(
+    analysis: dict, *, include_low_confidence: bool = False
+) -> tuple[list[dict], int]:
+    """Return exportable issues and how many low-ASR-confidence issues were filtered out."""
+    all_issues = list(analysis.get("issues", []))
+    if include_low_confidence:
+        return all_issues, 0
+    filtered = [issue for issue in all_issues if not issue.get("low_asr_confidence")]
+    return filtered, len(all_issues) - len(filtered)
+
+
+def export_pickups_markdown(
+    analysis: dict, *, include_low_confidence: bool = False
+) -> str:
     """Format narrator pickup issues as a readable Markdown table."""
     summary = analysis.get("summary", {})
-    issues = analysis.get("issues", [])
+    all_issues = list(analysis.get("issues", []))
+    issues, excluded_low_asr = _filter_export_issues(
+        analysis, include_low_confidence=include_low_confidence
+    )
     low_asr_count = int(
         summary.get(
             "low_asr_confidence",
-            sum(1 for issue in issues if issue.get("low_asr_confidence")),
+            sum(1 for issue in all_issues if issue.get("low_asr_confidence")),
         )
         or 0
     )
+    if excluded_low_asr > 0:
+        counts = Counter(issue.get("kind") for issue in issues)
+        guess_noun = (
+            "low-confidence ASR guess"
+            if excluded_low_asr == 1
+            else "low-confidence ASR guesses"
+        )
+        total_line = (
+            f"- Total issues: **{len(issues)}** "
+            f"({excluded_low_asr} {guess_noun} filtered out)"
+        )
+        omissions = counts.get("omission", 0)
+        substitutions = counts.get("substitution", 0)
+        insertions = counts.get("insertion", 0)
+        long_pauses = counts.get("long_pause", 0)
+        low_asr_line = f"- Low ASR confidence: {low_asr_count} ({excluded_low_asr} filtered out)"
+    else:
+        total_line = f"- Total issues: **{summary.get('total_issues', len(issues))}**"
+        omissions = summary.get("omission", 0)
+        substitutions = summary.get("substitution", 0)
+        insertions = summary.get("insertion", 0)
+        long_pauses = summary.get("long_pause", 0)
+        low_asr_line = f"- Low ASR confidence: {low_asr_count}"
+
     lines = [
         "# Audiobook Pickup List",
         "",
-        f"- Total issues: **{summary.get('total_issues', len(issues))}**",
-        f"- Omissions: {summary.get('omission', 0)}",
-        f"- Substitutions: {summary.get('substitution', 0)}",
-        f"- Insertions: {summary.get('insertion', 0)}",
-        f"- Long pauses: {summary.get('long_pause', 0)}",
-        f"- Low ASR confidence: {low_asr_count}",
+        total_line,
+        f"- Omissions: {omissions}",
+        f"- Substitutions: {substitutions}",
+        f"- Insertions: {insertions}",
+        f"- Long pauses: {long_pauses}",
+        low_asr_line,
         "",
     ]
     if not issues:
-        lines.append("No narration discrepancies detected.")
+        if excluded_low_asr > 0:
+            guess_noun = (
+                "low-confidence ASR guess"
+                if excluded_low_asr == 1
+                else "low-confidence ASR guesses"
+            )
+            lines.append(
+                f"No high-confidence narration discrepancies detected "
+                f"({excluded_low_asr} {guess_noun} filtered out)."
+            )
+        else:
+            lines.append("No narration discrepancies detected.")
         return "\n".join(lines) + "\n"
 
     lines.extend(
@@ -831,8 +885,13 @@ def export_pickups_markdown(analysis: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
-def export_pickups_csv(analysis: dict) -> str:
+def export_pickups_csv(
+    analysis: dict, *, include_low_confidence: bool = False
+) -> str:
     """Format narrator pickup issues as RFC 4180 CSV."""
+    issues, _ = _filter_export_issues(
+        analysis, include_low_confidence=include_low_confidence
+    )
     buffer = io.StringIO()
     writer = csv.writer(buffer, lineterminator="\n")
     fields = [
@@ -852,7 +911,7 @@ def export_pickups_csv(analysis: dict) -> str:
         "low_asr_confidence",
     ]
     writer.writerow(fields)
-    for issue in analysis.get("issues", []):
+    for issue in issues:
         row = []
         for field in fields:
             if field == "asr_confidence":
@@ -897,14 +956,18 @@ def _marker_description(issue: dict) -> str:
     return " | ".join(part for part in parts if part)
 
 
-def export_daw_markers(analysis: dict, *, daw: str = "reaper") -> str:
+def export_daw_markers(
+    analysis: dict, *, daw: str = "reaper", include_low_confidence: bool = False
+) -> str:
     """Export pickup issues as Reaper CSV, Adobe Audition TSV, or Pro Tools marker text.
 
     Marker start/end positions use ``book_time`` for full-book DAW timelines, while marker
     comments include the per-file ``track_time`` (including ``source_offset`` on split tracks).
     """
     key = _normalize_daw(daw)
-    issues = analysis.get("issues", [])
+    issues, _ = _filter_export_issues(
+        analysis, include_low_confidence=include_low_confidence
+    )
 
     if key == "reaper":
         buffer = io.StringIO()
@@ -1871,11 +1934,14 @@ _JS = """
   var tabButtons = Array.prototype.slice.call(document.querySelectorAll(".seg-tab"));
   var viewIssues = document.getElementById("view-issues");
   var viewReadalong = document.getElementById("view-readalong");
+  var issueListEl = document.getElementById("issue-list");
+  var filterEmptyEl = document.getElementById("filter-empty");
   var issueCards = Array.prototype.slice.call(document.querySelectorAll(".issue"));
   var filterButtons = Array.prototype.slice.call(document.querySelectorAll(".filter-btn"));
   var triageButtons = Array.prototype.slice.call(document.querySelectorAll(".triage-btn"));
   var docFilter = document.getElementById("doc-filter");
-  var hideLowAsr = document.getElementById("hide-low-asr");
+  var hideLowAsrEl = document.getElementById("hide-low-asr");
+  var hideLowAsr = Boolean(hideLowAsrEl && hideLowAsrEl.checked);
   var searchInput = document.getElementById("search-input");
   var exportToggle = document.querySelector('[data-action="toggle-export"]');
   var exportMenu = document.getElementById("export-menu");
@@ -1953,18 +2019,66 @@ _JS = """
   function applyFilters() {
     var query = (searchInput ? searchInput.value : "").trim().toLowerCase();
     var docVal = docFilter ? docFilter.value : "all";
-    var hideLow = Boolean(hideLowAsr && hideLowAsr.checked);
+    var hideLow = hideLowAsrEl ? Boolean(hideLowAsrEl.checked) : hideLowAsr;
+    hideLowAsr = hideLow;
+    var visibleCount = 0;
+    var hiddenOnlyByLowAsr = 0;
+    var firstVisible = null;
+    var selectedStillVisible = false;
     issueCards.forEach(function (card) {
       var flags = (card.dataset.flags || "").split(" ");
       var status = card.dataset.triage || "open";
       var matchKind = activeKind === "all" || flags.indexOf(activeKind) !== -1;
       var matchTriage = activeTriageFilter === "all" || status === activeTriageFilter;
       var matchDoc = docVal === "all" || (card.dataset.doc || "") === docVal;
-      var matchConf = !hideLow || card.dataset.lowAsr !== "true";
       var matchText = !query || (card.textContent || "").toLowerCase().indexOf(query) !== -1;
-      var visible = matchKind && matchTriage && matchDoc && matchConf && matchText;
+      var matchesOther = matchKind && matchTriage && matchDoc && matchText;
+      var matchConf = !hideLow || card.dataset.lowAsr !== "true";
+      var visible = matchesOther && matchConf;
       card.classList.toggle("hidden", !visible);
+      if (visible) {
+        visibleCount += 1;
+        if (!firstVisible) { firstVisible = card; }
+        if ((card.dataset.issueId || "") === selectedIssueId) {
+          selectedStillVisible = true;
+        }
+      } else if (matchesOther && hideLow && card.dataset.lowAsr === "true") {
+        hiddenOnlyByLowAsr += 1;
+      }
     });
+    if (issueListEl) {
+      issueListEl.classList.toggle("hidden", visibleCount === 0);
+    }
+    if (filterEmptyEl) {
+      filterEmptyEl.classList.toggle("hidden", visibleCount > 0);
+      if (visibleCount === 0) {
+        if (hideLow && hiddenOnlyByLowAsr > 0 && hiddenOnlyByLowAsr === issueCards.length) {
+          var noun = hiddenOnlyByLowAsr === 1
+            ? "item is a low-confidence ASR guess"
+            : "items are low-confidence ASR guesses";
+          filterEmptyEl.textContent = "All " + hiddenOnlyByLowAsr + " flagged " + noun +
+            " (likely transcriber noise). Uncheck 'Hide low-ASR noise' above to inspect them, " +
+            "or re-run with a larger Whisper model.";
+        } else if (hideLow && hiddenOnlyByLowAsr > 0) {
+          var subNoun = hiddenOnlyByLowAsr === 1
+            ? "matching item is a low-confidence ASR guess"
+            : "matching items are low-confidence ASR guesses";
+          filterEmptyEl.textContent = "All " + hiddenOnlyByLowAsr + " " + subNoun +
+            " (likely transcriber noise). Uncheck 'Hide low-ASR noise' above to inspect them, " +
+            "or re-run with a larger Whisper model.";
+        } else {
+          filterEmptyEl.textContent = "No issues match the active filters.";
+        }
+      }
+    }
+    if (!selectedStillVisible) {
+      if (firstVisible) {
+        selectIssueCard(firstVisible, false);
+      } else {
+        selectedIssueId = "";
+        issueCards.forEach(function (el) { el.classList.remove("selected"); });
+      }
+    }
   }
 
   function selectIssueCard(card, scrollIntoView) {
@@ -2007,7 +2121,7 @@ _JS = """
     });
   });
   if (docFilter) { docFilter.addEventListener("change", applyFilters); }
-  if (hideLowAsr) { hideLowAsr.addEventListener("change", applyFilters); }
+  if (hideLowAsrEl) { hideLowAsrEl.addEventListener("change", applyFilters); }
   if (searchInput) { searchInput.addEventListener("input", applyFilters); }
 
   issueCards.forEach(function (card) {
@@ -2716,7 +2830,8 @@ _JS = """
 
   updateTriageUI();
   applyFilters();
-  if (issueCards.length) { selectIssueCard(issueCards[0], false); }
+  var initialVisible = visibleIssueCards();
+  if (initialVisible.length) { selectIssueCard(initialVisible[0], false); }
   updateTransportReadout();
 })();
 """
@@ -2894,9 +3009,10 @@ def build_proof_html(
         )
 
     low_asr_hidden = "" if low_asr_total > 0 else " hidden"
+    low_asr_checked = " checked" if low_asr_total > 0 else ""
     low_asr_toggle_html = (
         f'<label class="toggle-chip{low_asr_hidden}">'
-        '<input type="checkbox" id="hide-low-asr"> '
+        f'<input type="checkbox" id="hide-low-asr"{low_asr_checked}> '
         f"Hide low-ASR noise ({low_asr_total})</label>"
     )
 
@@ -3034,11 +3150,33 @@ def build_proof_html(
         else ""
     )
 
-    body_list = (
-        '<div class="issue-list">' + "".join(rows_html) + "</div>"
-        if rows_html
-        else '<div class="empty">No flagged issues found.</div>'
-    )
+    if rows_html:
+        all_low_asr_hidden = low_asr_total == len(issues)
+        if all_low_asr_hidden:
+            noun = (
+                "item is a low-confidence ASR guess"
+                if low_asr_total == 1
+                else "items are low-confidence ASR guesses"
+            )
+            empty_filter_msg = (
+                f"All {low_asr_total} flagged {noun} (likely transcriber noise). "
+                "Uncheck 'Hide low-ASR noise' above to inspect them, "
+                "or re-run with a larger Whisper model."
+            )
+        else:
+            empty_filter_msg = "No issues match the active filters."
+        issue_list_cls = "issue-list hidden" if all_low_asr_hidden else "issue-list"
+        empty_filter_cls = "empty" if all_low_asr_hidden else "empty hidden"
+        body_list = (
+            f'<div class="{issue_list_cls}" id="issue-list">'
+            + "".join(rows_html)
+            + "</div>"
+            + f'<div class="{empty_filter_cls}" id="filter-empty">'
+            + html.escape(empty_filter_msg, quote=False)
+            + "</div>"
+        )
+    else:
+        body_list = '<div class="empty">No flagged issues found.</div>'
     drift_cls = "metric-ok" if metrics["within_threshold"] else "metric-warn"
     drift_status = "within" if metrics["within_threshold"] else "over"
     generated_html = (
@@ -3321,6 +3459,7 @@ def write_proof_bundle(
     daw: str = "reaper",
     audio_sources: dict[int, str] | None = None,
     sentences: list[dict] | None = None,
+    include_low_confidence: bool = False,
 ) -> dict[str, str]:
     """Atomically write JSON, Markdown, CSV, DAW marker, and HTML proofing artifacts."""
     daw_key = _normalize_daw(daw)
@@ -3364,9 +3503,20 @@ def write_proof_bundle(
 
     resolved_sentences = sentences if sentences is not None else analysis.get("sentences")
     write_text(json_path, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
-    write_text(md_path, export_pickups_markdown(analysis))
-    write_text(csv_path, export_pickups_csv(analysis))
-    write_text(markers_path, export_daw_markers(analysis, daw=daw_key))
+    write_text(
+        md_path,
+        export_pickups_markdown(analysis, include_low_confidence=include_low_confidence),
+    )
+    write_text(
+        csv_path,
+        export_pickups_csv(analysis, include_low_confidence=include_low_confidence),
+    )
+    write_text(
+        markers_path,
+        export_daw_markers(
+            analysis, daw=daw_key, include_low_confidence=include_low_confidence
+        ),
+    )
     write_text(
         html_path,
         build_proof_html(

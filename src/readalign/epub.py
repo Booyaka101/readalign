@@ -41,6 +41,7 @@ _BLOCK_TAGS = {
     "h4", "h5", "h6", "header", "hgroup", "li", "main", "nav", "ol", "p", "section", "table",
     "tbody", "td", "tfoot", "th", "thead", "tr", "ul",
 }
+_HEADING_TAGS = {"h1", "h2", "h3", "h4", "h5", "h6"}
 _SKIP_TAGS = {"script", "style", "head", "title", "audio", "video", "iframe", "template"}
 _ATOMIC_TAGS = {"svg", "math"}
 
@@ -113,6 +114,8 @@ class Sentence:
     words: list[str]
     #: Enclosing structures, outermost first, whether skippable or merely escapable.
     structure: tuple[Structure, ...] = ()
+    #: True when the sentence comes from a heading element (h1-h6).
+    is_heading: bool = False
 
 
 @dataclass
@@ -787,6 +790,16 @@ def _structure_chain(
     return tuple(chain), groups
 
 
+def _is_heading_block(block: etree._Element, body: etree._Element) -> bool:
+    """Return True when ``block`` is a heading element (h1-h6) or sits inside one."""
+    node: etree._Element | None = block
+    while node is not None and node is not body and isinstance(node.tag, str):
+        if local_name(node.tag).lower() in _HEADING_TAGS:
+            return True
+        node = node.getparent()
+    return False
+
+
 def _rewrite_block(
     block: etree._Element,
     items: list[_Item],
@@ -884,6 +897,7 @@ def annotate_document(
         if not units:
             continue
         structure, groups = _structure_chain(block, body, label, taken, groups)
+        is_heading = _is_heading_block(block, body)
         produced, counter = _rewrite_block(block, items, units, label, counter, taken)
         for identifier, text in produced:
             words = split_raw_words(text, language=language)
@@ -897,6 +911,7 @@ def annotate_document(
                     text=" ".join(text.split()),
                     words=words,
                     structure=structure,
+                    is_heading=is_heading,
                 )
             )
     return sentences
