@@ -3507,7 +3507,7 @@ _STUDIO_JS = r"""
       syncPrecisionHint.textContent = "MMS_FA phoneme boundaries (<30ms, CC BY-NC 4.0)";
     } else {
       syncPrecisionHint.textContent = syncPrecisionHint.dataset.defaultHint ||
-        "Built-in acoustic onset snap (MIT)";
+        "Built-in acoustic onset snap (AGPL-3.0)";
     }
   }
 
@@ -4265,7 +4265,8 @@ def render_studio_html(
         )
     else:
         default_precision_hint = (
-            "Built-in acoustic onset snap (MIT) \u00b7 install [qwen3] or [refine] for phoneme sync"
+            "Built-in acoustic onset snap (AGPL-3.0) \u00b7 "
+            "install [qwen3] or [refine] for phoneme sync"
         )
     audio_accept = ",".join(sorted(AUDIO_EXTENSIONS))
     config_payload = {
