@@ -16,7 +16,7 @@
   <a href="https://github.com/Booyaka101/readalign/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/Booyaka101/readalign/ci.yml?branch=main&style=flat-square&labelColor=181816&color=1f6f4a"></a>
   <a href="https://pypi.org/project/readalign/"><img alt="PyPI" src="https://img.shields.io/pypi/v/readalign?style=flat-square&labelColor=181816&color=c24d2c"></a>
   <a href="https://pypi.org/project/readalign/"><img alt="Python" src="https://img.shields.io/pypi/pyversions/readalign?style=flat-square&labelColor=181816&color=5c5a54"></a>
-  <a href="./LICENSE"><img alt="License" src="https://img.shields.io/badge/license-MIT-5c5a54?style=flat-square&labelColor=181816"></a>
+  <a href="./LICENSE"><img alt="License: AGPL-3.0" src="https://img.shields.io/badge/license-AGPL--3.0-5c5a54?style=flat-square&labelColor=181816"></a>
 </p>
 
 <p align="center">
@@ -441,4 +441,12 @@ PyPI distribution: `python -m build` then `twine upload dist/*`, enabling `pip i
 
 If `readalign` turns your audiobook and ebook into a clean read-along EPUB without manual timing work, consider [sponsoring on GitHub](https://github.com/sponsors/Booyaka101).
 
-[MIT](LICENSE). The bundled sample in `examples/aesop` is public domain: recording from LibriVox, text from Project Gutenberg. See `examples/aesop/README.md` for sources.
+Dual-licensed under GNU AGPL-3.0-or-later ([LICENSE](LICENSE)) and a Commercial License.
+
+Copyright (c) 2026 Christo Bosch (Booyaka101).
+
+Previously published MIT releases remain available under MIT. Changes on `main` and future releases are licensed under AGPL-3.0-or-later unless covered by a commercial license.
+
+For commercial licensing inquiries, contact `cbosch101@gmail.com`.
+
+The bundled sample in `examples/aesop` is public domain: recording from LibriVox, text from Project Gutenberg. See `examples/aesop/README.md` for sources.

@@ -2,7 +2,7 @@
   "title": "readalign",
   "repo_slug": "readalign",
   "category": "AUDIO / EPUB",
-  "meta_right": "v1.7.0 · PYTHON 3.11+ · MIT",
+  "meta_right": "v1.7.0 · PYTHON 3.11+ · AGPL-3.0",
   "tagline": "Turn an audiobook and matching ebook you own into one conformant EPUB 3 with Media Overlays.",
   "schematic": "audio",
   "status": "ok",
