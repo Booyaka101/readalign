@@ -17,7 +17,7 @@ from urllib.parse import quote, unquote, urlsplit
 
 from lxml import etree
 
-from .a11y import PRESETS, apply_accessibility_metadata, apply_preset_metadata
+from .a11y import PRESETS, append_meta, apply_accessibility_metadata, apply_preset_metadata
 from .align import TimedSentence
 from .audio import AudioTrack
 from .clock import format_clock
@@ -208,14 +208,6 @@ def _drop_existing_overlay_metadata(metadata: etree._Element) -> None:
             "media:"
         ):
             metadata.remove(element)
-
-
-def _set_meta(metadata: etree._Element, prop: str, value: str, refines: str | None = None) -> None:
-    element = etree.SubElement(metadata, f"{{{OPF_NS}}}meta")
-    element.set("property", prop)
-    if refines:
-        element.set("refines", refines)
-    element.text = value
 
 
 def _links_to(doc, css_path: str) -> list[etree._Element]:
@@ -413,12 +405,12 @@ def build_output(
         total += duration
 
     for overlay_id, duration in overlays:
-        _set_meta(metadata, "media:duration", format_clock(duration), refines=f"#{overlay_id}")
-    _set_meta(metadata, "media:duration", format_clock(total))
-    _set_meta(metadata, "media:active-class", ACTIVE_CLASS)
-    _set_meta(metadata, "media:playback-active-class", PLAYBACK_ACTIVE_CLASS)
+        append_meta(metadata, "media:duration", format_clock(duration), refines=f"#{overlay_id}")
+    append_meta(metadata, "media:duration", format_clock(total))
+    append_meta(metadata, "media:active-class", ACTIVE_CLASS)
+    append_meta(metadata, "media:playback-active-class", PLAYBACK_ACTIVE_CLASS)
     if narrator:
-        _set_meta(metadata, "media:narrator", narrator)
+        append_meta(metadata, "media:narrator", narrator)
 
     for doc in package.docs:
         files[doc.zip_path] = doc.serialize()

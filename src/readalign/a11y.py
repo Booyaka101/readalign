@@ -52,9 +52,17 @@ def _existing_meta_values(metadata: etree._Element, prop: str) -> list[tuple[etr
     return found
 
 
-def _append_meta(metadata: etree._Element, prop: str, value: str) -> etree._Element:
+def append_meta(
+    metadata: etree._Element,
+    prop: str,
+    value: str,
+    refines: str | None = None,
+) -> etree._Element:
+    """Append a ``<meta property="...">`` element to an OPF metadata container."""
     element = etree.SubElement(metadata, f"{{{OPF_NS}}}meta")
     element.set("property", prop)
+    if refines:
+        element.set("refines", refines)
     element.text = value
     return element
 
@@ -63,7 +71,7 @@ def _ensure_multi_meta(metadata: etree._Element, prop: str, value: str) -> None:
     target = _norm_meta_value(prop, value)
     if any(existing == target for _, existing in _existing_meta_values(metadata, prop)):
         return
-    _append_meta(metadata, prop, value)
+    append_meta(metadata, prop, value)
 
 
 def _is_fixed_layout_opf(opf_root: etree._Element) -> bool:
@@ -103,14 +111,14 @@ def apply_accessibility_metadata(
             for duplicate, _ in existing_summaries[1:]:
                 metadata.remove(duplicate)
         else:
-            _append_meta(metadata, "schema:accessibilitySummary", cleaned)
+            append_meta(metadata, "schema:accessibilitySummary", cleaned)
     elif not existing_summaries:
         default_text = (
             f"This publication includes synchronized audio and text narrated by {narrator}."
             if narrator
             else _DEFAULT_SUMMARY
         )
-        _append_meta(metadata, "schema:accessibilitySummary", default_text)
+        append_meta(metadata, "schema:accessibilitySummary", default_text)
 
 
 def apply_preset_metadata(
