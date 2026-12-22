@@ -272,9 +272,11 @@ def test_align_with_chapter_map_window_and_unmapped_remaining(tmp_path):
 
 
 def test_align_with_chapter_map_warns_when_out_of_order(tmp_path):
+    from readalign.smil import continuous_clips
+
     chapters = [
-        ("One", "<p>First chapter spoken early here.</p>"),
-        ("Two", "<p>Second chapter spoken later here.</p>"),
+        ("One", "<p>First chapter spoken early here. Another sentence follows now.</p>"),
+        ("Two", "<p>Second chapter spoken later here. Final sentence wraps up.</p>"),
     ]
     package, sentences = book(tmp_path, "ooo.epub", chapters=chapters)
     doc_hrefs = {index: doc.href for index, doc in enumerate(package.docs)}
@@ -291,7 +293,47 @@ def test_align_with_chapter_map_warns_when_out_of_order(tmp_path):
         sentences, words, tracks, chapter_map=chapter_map, doc_hrefs=doc_hrefs, log=logs.append
     )
     assert any("warning:" in line and "earlier than" in line for line in logs)
+    assert any("earlier than" in line for line in result.warnings)
     assert result.timed
+    for entry in result.timed:
+        track = tracks[entry.track_index - 1]
+        assert track.offset <= entry.start < entry.end <= track.end
+    clips = continuous_clips(result.timed, tracks)
+    assert len(clips) == len(result.timed)
+    assert all(
+        tracks[clip.track_index - 1].offset <= clip.start < clip.end
+        <= tracks[clip.track_index - 1].end
+        for clip in clips
+    )
+
+
+def test_align_with_chapter_map_warns_on_unmatched_rules(tmp_path):
+    chapters = [("One", "<p>The ship left the harbour at dawn.</p>")]
+    package, sentences = book(tmp_path, "unmatched_rule.epub", chapters=chapters)
+    doc_hrefs = {index: doc.href for index, doc in enumerate(package.docs)}
+    logs = []
+    result = align(
+        sentences,
+        speak(sentences, start=1.0),
+        make_tracks([30.0]),
+        chapter_map=[
+            {"document": "chapter1.xhtml", "track": 1},
+            {"document": "chaptr2_typo.xhtml", "track": 1},
+            {"doc_index": 99, "track": 1},
+        ],
+        doc_hrefs=doc_hrefs,
+        log=logs.append,
+    )
+    assert any("chaptr2_typo.xhtml" in w for w in result.warnings)
+    assert any("doc_index=99" in w for w in result.warnings)
+    assert sum("matched no document" in line for line in logs) == 2
+
+
+def test_align_records_token_pairs(tmp_path):
+    _, sentences = book(tmp_path, "pairs.epub")
+    result = align(sentences, speak(sentences), make_tracks([600.0]), log=lambda *_: None)
+    assert len(result.token_pairs) == result.matched_tokens
+    assert result.token_pairs == sorted(result.token_pairs)
 
 
 def test_align_with_chapter_map_missing_audio_raises(tmp_path):

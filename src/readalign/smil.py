@@ -34,6 +34,7 @@ from .epub import (
     local_name,
 )
 from .errors import InputError
+from .textnorm import _CJK_RANGE
 
 SMIL_NS = "http://www.w3.org/ns/SMIL"
 EPUB_NS = "http://www.idpf.org/2007/ops"
@@ -41,7 +42,7 @@ EPUB_NS = "http://www.idpf.org/2007/ops"
 GRANULARITIES = ("sentence", "word")
 
 _NSMAP = {None: SMIL_NS, "epub": EPUB_NS}
-_WORD_OR_SPACE_RE = re.compile(r"\S+|\s+")
+_WORD_OR_SPACE_RE = re.compile(rf"[{_CJK_RANGE}]|[^{_CJK_RANGE}\s]+|\s+")
 
 
 def is_remote_url(href: str) -> bool:
@@ -83,18 +84,39 @@ def continuous_clips(
     if len(positions) != len(tracks):
         raise InputError("audio track indices must be unique")
     previous_start = -math.inf
+    previous_doc: int | None = None
+    has_out_of_order_docs = False
     for entry in entries:
         if entry.track_index not in positions:
             raise InputError(f"alignment references unknown audio track {entry.track_index}")
         track = tracks[positions[entry.track_index]]
+        if (
+            previous_doc is not None
+            and entry.sentence.doc_index != previous_doc
+            and entry.start < previous_start
+        ):
+            # Out-of-order chapter maps place separate spine overlays on earlier tracks.
+            previous_start = -math.inf
+            has_out_of_order_docs = True
         if (not math.isfinite(entry.start) or not math.isfinite(entry.end)
                 or not track.offset <= entry.start < entry.end <= track.end
                 or entry.start < previous_start):
             raise InputError("alignment timestamps must be finite, ordered and inside their track")
         previous_start = entry.start
+        previous_doc = entry.sentence.doc_index
     clips = []
     for index, entry in enumerate(entries):
-        end = entries[index + 1].start if index + 1 < len(entries) else entry.end
+        next_entry = entries[index + 1] if index + 1 < len(entries) else None
+        if next_entry is not None and (
+            not has_out_of_order_docs
+            or (
+                next_entry.sentence.doc_index == entry.sentence.doc_index
+                and next_entry.start >= entry.start
+            )
+        ):
+            end = next_entry.start
+        else:
+            end = entry.end
         start = entry.start
         position = positions[entry.track_index]
         # A gap can span files, including a file with no matched words. Each SMIL

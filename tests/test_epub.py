@@ -345,3 +345,58 @@ def test_non_fxl_explicitly_positioned_spans_still_separate(tmp_path):
     path = build_epub(str(tmp_path / "pos.epub"), chapters=[("One", body)])
     sentences = sentences_of(load_epub(path))
     assert [(s.fragment_id, s.text) for s in sentences] == [("p1", "Alpha beta.")]
+
+
+def test_load_epub_falls_back_to_opf_dc_language(tmp_path):
+    import zipfile
+
+    epub_path = str(tmp_path / "de.epub")
+    container = """<?xml version="1.0" encoding="UTF-8"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles>
+    <rootfile full-path="EPUB/package.opf" media-type="application/oebps-package+xml"/>
+  </rootfiles>
+</container>
+"""
+    opf = """<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:identifier id="uid">urn:uuid:de-test</dc:identifier>
+    <dc:title>Deutsch</dc:title>
+    <dc:language>de-DE</dc:language>
+  </metadata>
+  <manifest>
+    <item id="c1" href="chapter1.xhtml" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine><itemref idref="c1"/></spine>
+</package>
+"""
+    body = "<p>Das Buch (vgl. Abs. 3) erschien am 1. Mai. Danach ging es weiter.</p>"
+    with zipfile.ZipFile(epub_path, "w", zipfile.ZIP_DEFLATED) as archive:
+        info = zipfile.ZipInfo("mimetype")
+        info.compress_type = zipfile.ZIP_STORED
+        archive.writestr(info, b"application/epub+zip")
+        archive.writestr("META-INF/container.xml", container)
+        archive.writestr("EPUB/package.opf", opf)
+        chapter_xml = DOC.format(title="Kapitel", body=body).encode("utf-8")
+        archive.writestr("EPUB/chapter1.xhtml", chapter_xml)
+
+    package = load_epub(epub_path)
+    assert package.language() == "de-DE"
+    assert [s.text for s in sentences_of(package)] == [
+        "Das Buch (vgl. Abs. 3) erschien am 1. Mai.",
+        "Danach ging es weiter.",
+    ]
+
+
+def test_skip_docs_records_unmatched_patterns(tmp_path):
+    path = build_epub(
+        str(tmp_path / "skip_unmatched.epub"),
+        chapters=[
+            ("One", "<p>Chapter one text.</p>"),
+            ("Two", "<p>Chapter two text.</p>"),
+        ],
+    )
+    package = load_epub(path, skip_docs=["chapter1.xhtml", "nonexistent.xhtml", "typo*.xhtml"])
+    assert package.skipped_docs == ["chapter1.xhtml"]
+    assert package.unmatched_skip_docs == ["nonexistent.xhtml", "typo*.xhtml"]

@@ -20,6 +20,7 @@ from lxml import etree
 from .errors import DRMError, InputError
 from .members import ArchiveMember, Member, open_archive
 from .sentences import split_sentences
+from .textnorm import split_raw_words
 
 XHTML_NS = "http://www.w3.org/1999/xhtml"
 OPF_NS = "http://www.idpf.org/2007/opf"
@@ -182,6 +183,7 @@ class EpubPackage:
     upgraded_from_epub2: bool = False
     fixed_layout: bool = False
     skipped_docs: list[str] = field(default_factory=list)
+    unmatched_skip_docs: list[str] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         if not self.source_epub_version:
@@ -197,6 +199,12 @@ class EpubPackage:
 
     def title(self) -> str | None:
         for element in self.opf_tree.getroot().iter(f"{{{DC_NS}}}title"):
+            if element.text and element.text.strip():
+                return element.text.strip()
+        return None
+
+    def language(self) -> str | None:
+        for element in self.opf_tree.getroot().iter(f"{{{DC_NS}}}language"):
             if element.text and element.text.strip():
                 return element.text.strip()
         return None
@@ -283,9 +291,11 @@ def is_fixed_layout(opf_tree: etree._ElementTree) -> bool:
     return False
 
 
-def _matches_skip_pattern(item: ManifestItem, zip_path: str, patterns: tuple[str, ...]) -> bool:
+def _matching_skip_patterns(
+    item: ManifestItem, zip_path: str, patterns: tuple[str, ...]
+) -> list[str]:
     if not patterns:
-        return False
+        return []
     href_raw = item.href.replace("\\", "/")
     href_decoded = unquote(href_raw)
     zip_norm = zip_path.replace("\\", "/")
@@ -296,11 +306,12 @@ def _matches_skip_pattern(item: ManifestItem, zip_path: str, patterns: tuple[str
         posixpath.basename(href_decoded).casefold(),
         posixpath.basename(zip_norm).casefold(),
     )
+    matched: list[str] = []
     for pattern in patterns:
         pat = pattern.replace("\\", "/").casefold()
         if any(fnmatch.fnmatchcase(candidate, pat) for candidate in candidates):
-            return True
-    return False
+            matched.append(pattern)
+    return matched
 
 
 def load_epub(
@@ -440,7 +451,9 @@ def _load_documents(
 ) -> None:
     recovered_docs = upgrade_result.recovered_docs if upgrade_result is not None else set()
     reencoded_docs = upgrade_result.reencoded_docs if upgrade_result is not None else {}
+    effective_language = language if language is not None else package.language()
     patterns = tuple(pattern.strip() for pattern in skip_docs if pattern and pattern.strip())
+    matched_patterns: set[str] = set()
     for item_id in package.spine_ids:
         item = package.manifest.get(item_id)
         if item is None or item.media_type != "application/xhtml+xml":
@@ -448,7 +461,9 @@ def _load_documents(
         zip_path = package.resolve(item.href)
         if zip_path not in package.files:
             continue
-        if _matches_skip_pattern(item, zip_path, patterns):
+        hits = _matching_skip_patterns(item, zip_path, patterns)
+        if hits:
+            matched_patterns.update(hits)
             package.skipped_docs.append(item.href)
             continue
         existing = package.files[zip_path]
@@ -465,9 +480,14 @@ def _load_documents(
             reencoded_from=encoding or reencoded_docs.get(zip_path),
         )
         doc.sentences = annotate_document(
-            doc.tree, doc_index, fixed_layout=package.fixed_layout, language=language
+            doc.tree, doc_index, fixed_layout=package.fixed_layout, language=effective_language
         )
         package.docs.append(doc)
+    seen_unmatched: set[str] = set()
+    for pattern in patterns:
+        if pattern not in matched_patterns and pattern not in seen_unmatched:
+            seen_unmatched.add(pattern)
+            package.unmatched_skip_docs.append(pattern)
 
 
 # --- sentence extraction and id assignment ---------------------------------------------------
@@ -866,7 +886,7 @@ def annotate_document(
         structure, groups = _structure_chain(block, body, label, taken, groups)
         produced, counter = _rewrite_block(block, items, units, label, counter, taken)
         for identifier, text in produced:
-            words = text.split()
+            words = split_raw_words(text, language=language)
             if not words:
                 continue
             sentences.append(
@@ -874,7 +894,7 @@ def annotate_document(
                     doc_index=doc_index,
                     index=len(sentences),
                     fragment_id=identifier,
-                    text=" ".join(words),
+                    text=" ".join(text.split()),
                     words=words,
                     structure=structure,
                 )

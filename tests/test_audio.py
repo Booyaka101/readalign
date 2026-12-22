@@ -288,3 +288,58 @@ def test_prepare_tracks_splits_chapters_with_exact_cumulative_offsets(tmp_path, 
         assert probed.get("chapters", []) == []
         assert track.duration == pytest.approx(_duration_of(probed, track.path), abs=1e-6)
     assert source.read_bytes() == original
+
+
+def test_discover_inputs_handles_square_brackets_in_paths(tmp_path):
+    bracket_file = tmp_path / "Book Two [Unabridged].mp3"
+    bracket_file.write_bytes(b"x")
+    assert discover_inputs(str(bracket_file)) == [str(bracket_file)]
+
+    bracket_dir = tmp_path / "Author [Draft]"
+    bracket_dir.mkdir()
+    part1 = bracket_dir / "part1 [a].mp3"
+    part2 = bracket_dir / "part2 [b].mp3"
+    part1.write_bytes(b"x")
+    part2.write_bytes(b"x")
+    assert discover_inputs(str(bracket_dir)) == [str(part1), str(part2)]
+
+
+def test_output_plan_aac_and_allow_opus_false(monkeypatch, tmp_path):
+    from readalign import audio
+
+    opus_probe = {
+        "streams": [{"codec_type": "audio", "codec_name": "opus"}],
+        "format": {"format_name": "ogg", "duration": "10"},
+    }
+    mp3_probe = {
+        "streams": [{"codec_type": "audio", "codec_name": "mp3"}],
+        "format": {"format_name": "mp3", "duration": "10"},
+    }
+    aac_probe = {
+        "streams": [{"codec_type": "audio", "codec_name": "aac"}],
+        "format": {"format_name": "mov,mp4,m4a,3gp,3g2,mj2", "duration": "10"},
+    }
+    assert _output_plan("a.opus", opus_probe, "auto", allow_opus=True) == (
+        ".opus", "audio/ogg; codecs=opus", False
+    )
+    assert _output_plan("a.opus", opus_probe, "auto", allow_opus=False) == (
+        ".m4a", "audio/mp4", True
+    )
+    assert _output_plan("a.mp3", mp3_probe, "auto", allow_opus=False) == (
+        ".mp3", "audio/mpeg", False
+    )
+    assert _output_plan("a.opus", opus_probe, "aac") == (".m4a", "audio/mp4", True)
+    assert _output_plan("a.mp3", mp3_probe, "aac") == (".m4a", "audio/mp4", True)
+    assert _output_plan("a.m4a", aac_probe, "aac") == (".m4a", "audio/mp4", False)
+
+    source = tmp_path / "book.opus"
+    source.write_bytes(b"x")
+    monkeypatch.setattr(audio, "ffprobe", lambda _path: opus_probe)
+    planned = audio.plan_tracks([str(source)], audio_format="auto", allow_opus=False)
+    assert (planned[0].suffix, planned[0].media_type, planned[0].transcode) == (
+        ".m4a", "audio/mp4", True
+    )
+    planned_aac = audio.plan_tracks([str(source)], audio_format="aac")
+    assert (planned_aac[0].suffix, planned_aac[0].media_type, planned_aac[0].transcode) == (
+        ".m4a", "audio/mp4", True
+    )

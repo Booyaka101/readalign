@@ -162,6 +162,27 @@ def _reject_drm(path: str, probe: dict | None = None) -> None:
 
 def discover_inputs(path: str) -> list[str]:
     """Return the audio files to use, in playback order."""
+    if os.path.exists(path):
+        if os.path.isfile(path):
+            _reject_drm(path)
+            if os.path.splitext(path)[1].lower() not in AUDIO_EXTENSIONS:
+                raise InputError(
+                    f"{path} does not look like an audio file "
+                    f"(expected one of {', '.join(sorted(AUDIO_EXTENSIONS))})"
+                )
+            return [path]
+        entries = []
+        for name in os.listdir(path):
+            suffix = os.path.splitext(name)[1].lower()
+            if suffix in DRM_EXTENSIONS:
+                # Refuse the whole directory rather than transcribe around a protected file.
+                raise DRMError(f"readalign does not handle DRM-protected files: {name}")
+            if suffix in AUDIO_EXTENSIONS and os.path.isfile(os.path.join(path, name)):
+                entries.append(os.path.join(path, name))
+        if not entries:
+            wanted = ", ".join(sorted(AUDIO_EXTENSIONS))
+            raise InputError(f"no audio files in {path} (looked for {wanted})")
+        return sorted(entries, key=natural_key)
     if globlib.has_magic(path):
         # The shell does not expand patterns handed to a native command on Windows, so the
         # glob has to be read here rather than left to argv.
@@ -179,28 +200,7 @@ def discover_inputs(path: str) -> list[str]:
                 f"(expected one of {', '.join(sorted(AUDIO_EXTENSIONS))})"
             )
         return sorted(entries, key=natural_key)
-    if not os.path.exists(path):
-        raise InputError(f"audio not found: {path}")
-    if os.path.isfile(path):
-        _reject_drm(path)
-        if os.path.splitext(path)[1].lower() not in AUDIO_EXTENSIONS:
-            raise InputError(
-                f"{path} does not look like an audio file "
-                f"(expected one of {', '.join(sorted(AUDIO_EXTENSIONS))})"
-            )
-        return [path]
-    entries = []
-    for name in os.listdir(path):
-        suffix = os.path.splitext(name)[1].lower()
-        if suffix in DRM_EXTENSIONS:
-            # Refuse the whole directory rather than transcribe around a protected file.
-            raise DRMError(f"readalign does not handle DRM-protected files: {name}")
-        if suffix in AUDIO_EXTENSIONS and os.path.isfile(os.path.join(path, name)):
-            entries.append(os.path.join(path, name))
-    if not entries:
-        wanted = ", ".join(sorted(AUDIO_EXTENSIONS))
-        raise InputError(f"no audio files in {path} (looked for {wanted})")
-    return sorted(entries, key=natural_key)
+    raise InputError(f"audio not found: {path}")
 
 
 def _chapters_from(probe: dict) -> list[Chapter]:
@@ -218,7 +218,9 @@ def _chapters_from(probe: dict) -> list[Chapter]:
     return chapters
 
 
-def _output_plan(path: str, probe: dict, audio_format: str = "auto") -> tuple[str, str, bool]:
+def _output_plan(
+    path: str, probe: dict, audio_format: str = "auto", *, allow_opus: bool = True
+) -> tuple[str, str, bool]:
     """Pick the extension, media type and whether a transcode is needed for a source file."""
     stream = _audio_stream(probe, path)
     codec = (stream.get("codec_name") or "").lower()
@@ -226,11 +228,14 @@ def _output_plan(path: str, probe: dict, audio_format: str = "auto") -> tuple[st
         return ".mp3", "audio/mpeg", codec != "mp3"
     names = (probe.get("format", {}).get("format_name") or "").split(",")
     container = {name.strip() for name in names}
+    if audio_format == "aac":
+        is_m4a = codec == "aac" and bool(container & {"mov", "mp4", "m4a", "3gp", "3g2", "mj2"})
+        return ".m4a", "audio/mp4", not is_m4a
     if codec == "mp3":
         return ".mp3", "audio/mpeg", False
     if codec == "aac" and container & {"mov", "mp4", "m4a", "3gp", "3g2", "mj2"}:
         return ".m4a", "audio/mp4", False
-    if codec == "opus" and container & {"ogg"}:
+    if allow_opus and codec == "opus" and container & {"ogg"}:
         return ".opus", "audio/ogg; codecs=opus", False
     return ".m4a", "audio/mp4", True
 
@@ -270,10 +275,11 @@ def plan_tracks(
     audio_format: str = "auto",
     split_chapters: str = "auto",
     max_track_minutes: float = 45.0,
+    allow_opus: bool = True,
 ) -> list[PlannedTrack]:
     """Probe every source and plan the prepared output tracks and split intervals."""
-    if audio_format not in {"auto", "mp3"}:
-        raise InputError("audio format must be auto or mp3")
+    if audio_format not in {"auto", "mp3", "aac"}:
+        raise InputError("audio format must be auto, mp3, or aac")
     if split_chapters not in {"auto", "always", "never"}:
         raise InputError("split chapters policy must be auto, always, or never")
     if not math.isfinite(max_track_minutes) or max_track_minutes < 0:
@@ -285,7 +291,9 @@ def plan_tracks(
     for source in sources:
         probe = ffprobe(source)
         _reject_drm(source, probe)
-        suffix, media_type, transcode = _output_plan(source, probe, audio_format)
+        suffix, media_type, transcode = _output_plan(
+            source, probe, audio_format, allow_opus=allow_opus
+        )
         if split_chapters == "never":
             planned.append(
                 PlannedTrack(
@@ -349,6 +357,7 @@ def prepare_tracks(
     audio_format: str = "auto",
     split_chapters: str = "never",
     max_track_minutes: float = 45.0,
+    allow_opus: bool = True,
     planned: list[PlannedTrack] | None = None,
 ) -> list[AudioTrack]:
     """Copy, transcode, or split every source into EPUB core media types and measure them.
@@ -356,6 +365,8 @@ def prepare_tracks(
     MP3, AAC-in-MP4 and Opus-in-Ogg are core media types in EPUB 3, so they are stream-copied.
     Anything else (FLAC, WAV, ALAC, WMA) is transcoded to AAC, because a reading system is not
     required to play it. Explicit MP3 output avoids AAC/Opus decoder limitations in some readers.
+    Setting ``allow_opus=False`` or ``audio_format="aac"`` forces Opus to transcode to AAC for
+    reading systems such as Apple Books that reject Ogg Opus.
     """
     if planned is None:
         planned = plan_tracks(
@@ -363,6 +374,7 @@ def prepare_tracks(
             audio_format=audio_format,
             split_chapters=split_chapters,
             max_track_minutes=max_track_minutes,
+            allow_opus=allow_opus,
         )
     audio_dir = os.path.join(workdir, "audio")
     for item in planned:

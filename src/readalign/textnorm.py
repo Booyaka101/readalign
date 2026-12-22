@@ -36,6 +36,7 @@ _DIGITS_RE = re.compile(r"\d")
 _WORD_SPLIT_RE = re.compile(r"[—–―/]+|-{2,}")  # noqa: RUF001
 _CJK_RANGE = r"\u3040-\u30ff\u31f0-\u31ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff"
 _NON_EN_SCRIPT_SPLIT_RE = re.compile(rf"[{_CJK_RANGE}]|\d+|[^{_CJK_RANGE}\d]+")
+_RAW_WORD_RE = re.compile(rf"[{_CJK_RANGE}]|[^{_CJK_RANGE}\s]+")
 
 
 def _small_number_words(value: int) -> list[str]:
@@ -237,6 +238,14 @@ def tokenize_words(
     return tokens, origins
 
 
-def split_raw_words(text: str) -> list[str]:
-    """Split running text into raw words on whitespace."""
-    return text.split()
+def split_raw_words(text: str, *, language: str | None = None) -> list[str]:
+    """Split running text into raw word units, breaking CJK runs into characters.
+
+    Latin and other space-delimited scripts keep whitespace-separated tokens intact.
+    The ``language`` keyword is accepted for symmetry with :func:`tokenize_words` while
+    splitting itself follows script boundaries so auto-detected CJK text works too.
+    """
+    del language
+    if not text:
+        return []
+    return _RAW_WORD_RE.findall(text)
