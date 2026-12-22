@@ -470,44 +470,47 @@ def test_patch_epub_forwards_skip_docs_language_and_transcodes_opus_for_apple_bo
         captured_load.update(kwargs)
         return orig_load(path, **kwargs)
 
-    seen_formats: list[str] = []
+    seen_calls: list[tuple[str, bool]] = []
 
-    def fake_plan(sources, *, audio_format="auto", split_chapters="auto", max_track_minutes=45.0):
-        seen_formats.append(audio_format)
-        if audio_format == "auto":
-            return [
-                PlannedTrack(
-                    index=1,
-                    source=sources[0],
-                    probe={},
-                    suffix=".opus",
-                    media_type="audio/ogg; codecs=opus",
-                    transcode=False,
-                )
-            ]
+    def fake_plan(
+        sources,
+        *,
+        audio_format="auto",
+        split_chapters="auto",
+        max_track_minutes=45.0,
+        allow_opus=True,
+    ):
+        seen_calls.append((audio_format, allow_opus))
         return [
             PlannedTrack(
                 index=1,
                 source=sources[0],
                 probe={},
-                suffix=".mp3",
-                media_type="audio/mpeg",
+                suffix=".m4a",
+                media_type="audio/mp4",
                 transcode=True,
             )
         ]
 
     src_opus = tmp_path / "book.opus"
     src_opus.write_bytes(b"OggS")
-    prepared_mp3 = tmp_path / "part001.mp3"
-    prepared_mp3.write_bytes(b"ID3")
-    track = make_tracks([5.0], suffix=".mp3")[0]
-    track.path = str(prepared_mp3)
+    prepared_m4a = tmp_path / "part001.m4a"
+    prepared_m4a.write_bytes(b"\x00\x00\x00\x18ftypM4A ")
+    track = make_tracks([5.0], suffix=".m4a")[0]
+    track.media_type = "audio/mp4"
+    track.path = str(prepared_m4a)
+
+    seen_prepare_allow_opus: list[bool] = []
+
+    def fake_prepare(*args, **kwargs):
+        seen_prepare_allow_opus.append(kwargs["allow_opus"])
+        return [track]
 
     monkeypatch.setattr(patch_mod, "load_epub", spy_load)
     monkeypatch.setattr(patch_mod, "require_ffmpeg", lambda: None)
     monkeypatch.setattr(patch_mod, "discover_inputs", lambda path: [str(src_opus)])
     monkeypatch.setattr(patch_mod, "plan_tracks", fake_plan)
-    monkeypatch.setattr(patch_mod, "prepare_tracks", lambda *args, **kwargs: [track])
+    monkeypatch.setattr(patch_mod, "prepare_tracks", fake_prepare)
 
     out_path = str(tmp_path / "patched.epub")
     summary = patch_epub(
@@ -522,6 +525,7 @@ def test_patch_epub_forwards_skip_docs_language_and_transcodes_opus_for_apple_bo
     )
     assert captured_load["skip_docs"] == ("chapter1.xhtml",)
     assert captured_load["language"] == "de"
-    assert seen_formats == ["auto", "mp3"]
+    assert seen_calls == [("auto", False)]
+    assert seen_prepare_allow_opus == [False]
     assert summary["matched_sentences"] == 1
-    assert summary["audio_hrefs"] == {1: "audio/part001.mp3"}
+    assert summary["audio_hrefs"] == {1: "audio/part001.m4a"}

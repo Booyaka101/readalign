@@ -8,23 +8,32 @@
   `readalign[multilingual]` (`num2words`) number expansion without forcing English expansion on
   non-English books. Language plumbing now flows through `load_epub`, `align`, and `proof`.
 - New: Apple Silicon MLX Whisper backend behind the optional `readalign[mlx]` extra
-  (`--backend {auto,faster-whisper,mlx}`) and batched `faster-whisper` inference (`--batch-size`),
-  recorded in transcript cache keys and the JSON report (`asr_backend`, `batch_size`).
+  (`--asr-backend {auto,faster-whisper,mlx}`) and batched `faster-whisper` inference
+  (`--batch-size`), recorded in transcript cache keys and the JSON report (`asr_backend`,
+  `batch_size`). When `--no-vad` is combined with `--batch-size > 1`, inference falls back to
+  `batch_size=1` with a warning.
 - New: word-level sidecars for `--granularity word` (`align.json` per-word timings and karaoke
   WebVTT cue timestamps), dark-mode-safe default highlight CSS with validated `--highlight-color`
   and `--highlight-css` overrides, EPUB Accessibility 1.1 metadata (`--accessibility-metadata`),
   the `--preset apple-books` preset, and `check --a11y --preset apple-books` auditing.
 - New: repeatable `--skip-doc` exclusions, fixed-layout (FXL) XHTML text extraction, `--chapters`
-  JSON chapter map pinning (validated up front before audio preparation or ASR), and
-  `readalign patch` to rebuild overlays and sidecars from an edited `align.json` without re-running
-  Whisper. Shared work-directory collision guards live in `readalign.fs.reserve_work_paths`.
-- New: interactive HTML proofing report (`build --proof-report`) and `readalign proof` narration
-  QA bundle emitting `proof.html`, `proof-report.json`, `pickups.md`, `pickups.csv`, and DAW
-  markers for Reaper, Audition, and Pro Tools (`--daw`, `--long-pause-seconds`).
-- New: public Python API (`BuildOptions`, `BuildResult`, `build_book`, `check_book`),
+  JSON chapter map pinning (validated up front before audio preparation or ASR), `--audio-format aac`
+  (automatic AAC `.m4a` transcoding for Opus inputs under `--preset apple-books`), and
+  `readalign patch` to rebuild overlays from an edited `align.json` without re-running Whisper
+  (supporting `--skip-doc`, `--language`, and `--use-clip-times` with word-level rescaling and
+  track-boundary re-resolution). Shared work-directory collision guards live in
+  `readalign.fs.reserve_work_paths`.
+- New: Editorial Studio Proofing & Read-Along Workbench (`build --proof-report` and
+  `readalign proof`) emitting `proof.html`, `proof-report.json`, `pickups.md`, `pickups.csv`, and
+  DAW markers for Reaper, Audition, and Pro Tools (`--daw`, `--long-pause-seconds`). Uses global
+  token-stream alignment, compound/hyphenation suppression, ASR confidence flagging, consistent
+  `source_offset` timing, warm paper/charcoal light/dark themes, Read-Along live view, sticky DAW
+  transport bar (clip/continuous modes), keyboard shortcuts, and client-side triage exports.
+- New: public Python API (`BuildOptions`, `BuildResult`, `PatchOptions`, `ProofOptions`,
+  `build_book`, `check_book`, `patch_book`, `proof_book`, `batch_build`),
   `readalign batch` (library, paired folders, CSV/JSON manifests, `--resume`), `readalign watch`,
-  `Dockerfile` / `docker-compose.yml`, and an optional Calibre plugin under
-  `contrib/calibre-plugin/`.
+  `Dockerfile` / `docker-compose.yml` (with optional `INSTALL_CUDA=1` build arg), and an optional
+  Calibre plugin under `contrib/calibre-plugin/` (never writes outputs inside Calibre's library).
 - Fixed: `batch --library` now pairs flat directories containing multiple books by stem via shared
   `pair_stem_files` instead of merging all audio files into the first book, and `batch --summary`
   defaults to `<--out>/batch-summary.json` (including 0-job runs).
@@ -34,6 +43,10 @@
   rapid-click cancellation) while blocking untrusted URI schemes.
 - Fixed: `patch_epub` now reserves explicit `--work-dir` paths via `fs.reserve_work_paths` to
   prevent overwriting input audio, ebooks, or `align.json`.
+- Fixed: `batch` and `watch` reject explicit `--proof-report PATH` values to avoid overwriting one
+  shared HTML file across multiple books (bare `--proof-report` writes per-book reports).
+- Fixed: unmatched `--skip-doc` patterns and alignment warnings (such as out-of-order chapter
+  maps) now surface in `readalign-report.json` and `proof-report.json` warnings.
 
 ## 1.6.0 - 2026-12-20
 

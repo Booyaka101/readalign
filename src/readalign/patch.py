@@ -11,7 +11,6 @@ from collections import defaultdict
 from collections.abc import Collection
 from urllib.parse import unquote
 
-from .a11y import _AUDIO_APPLE_BOOKS_OK
 from .align import (
     TimedSentence,
     TimedWord,
@@ -570,34 +569,22 @@ def patch_epub(
     try:
         protected = [epub_path, align_json_path, resolved_out, *sources]
         reserve_work_paths(active_work_dir, len(sources), protected)
-        effective_audio_format = audio_format
+        allow_opus = not (preset == "apple-books" and audio_format == "auto")
         planned = plan_tracks(
             sources,
-            audio_format=effective_audio_format,
+            audio_format=audio_format,
             split_chapters=split_chapters,
             max_track_minutes=max_track_minutes,
+            allow_opus=allow_opus,
         )
-        if preset == "apple-books" and audio_format == "auto" and any(
-            item.media_type.lower() not in _AUDIO_APPLE_BOOKS_OK for item in planned
-        ):
-            log(
-                "note: apple-books preset requires MP3 or AAC audio; "
-                "transcoding incompatible input to MP3"
-            )
-            effective_audio_format = "mp3"
-            planned = plan_tracks(
-                sources,
-                audio_format=effective_audio_format,
-                split_chapters=split_chapters,
-                max_track_minutes=max_track_minutes,
-            )
         reserve_work_paths(active_work_dir, len(planned), protected)
         tracks = prepare_tracks(
             sources,
             active_work_dir,
             audio_bitrate,
             log=log,
-            audio_format=effective_audio_format,
+            audio_format=audio_format,
+            allow_opus=allow_opus,
             planned=planned,
         )
         timed_slots, stats = _match_rows(

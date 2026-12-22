@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
+import subprocess
 import zipfile
 from urllib.parse import unquote
 
@@ -27,7 +29,9 @@ def _fake_audio_pipeline(monkeypatch, duration: float = 20.0):
     def fake_plan(sources, **kwargs):
         return make_tracks([duration])
 
-    def fake_prepare(sources, work_dir, bitrate, log=print, audio_format="auto", planned=None):
+    def fake_prepare(
+        sources, work_dir, bitrate, log=print, audio_format="auto", allow_opus=True, planned=None
+    ):
         audio_dir = os.path.join(work_dir, "audio")
         os.makedirs(audio_dir, exist_ok=True)
         tracks = make_tracks([duration])
@@ -65,8 +69,13 @@ def _words_from_epub(epub_path: str, *, skip_docs=(), language=None) -> list[Wor
 def test_top_level_api_reexports_and_options():
     assert readalign.BuildOptions is readalign.api.BuildOptions
     assert readalign.BuildResult is readalign.api.BuildResult
+    assert readalign.PatchOptions is readalign.api.PatchOptions
+    assert readalign.ProofOptions is readalign.api.ProofOptions
     assert readalign.build_book is readalign.api.build_book
     assert readalign.check_book is readalign.api.check_book
+    assert readalign.patch_book is readalign.api.patch_book
+    assert readalign.proof_book is readalign.api.proof_book
+    assert readalign.batch_build is readalign.api.batch_build
 
     opts = readalign.BuildOptions(
         epub="book.epub",
@@ -515,3 +524,247 @@ def test_build_book_with_print_log_does_not_recurse(tmp_path, monkeypatch):
         log=print,
     )
     assert result.ok is True
+
+
+def test_apple_books_preset_transcodes_real_opus_to_aac(tmp_path, monkeypatch, capsys):
+    if shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None:
+        pytest.skip("ffmpeg and ffprobe are required")
+
+    opus_path = tmp_path / "narration.opus"
+    res = subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=4",
+            "-c:a",
+            "libopus",
+            str(opus_path),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    if res.returncode != 0:
+        pytest.skip(f"ffmpeg libopus unavailable: {res.stderr.strip()}")
+
+    src_epub = build_epub(
+        str(tmp_path / "book.epub"),
+        chapters=[("One", "<p>Hello world. Goodbye world.</p>")],
+    )
+    out_epub = tmp_path / "apple.epub"
+    report_path = tmp_path / "report.json"
+
+    def fake_transcribe(tracks, **kwargs):
+        return (
+            [
+                Word("Hello", 0.2, 0.7, 0.98),
+                Word("world.", 0.7, 1.3, 0.98),
+                Word("Goodbye", 1.8, 2.4, 0.98),
+                Word("world.", 2.4, 3.0, 0.98),
+            ],
+            {
+                "device": "cpu",
+                "compute_type": "int8",
+                "model": kwargs["model_name"],
+                "backend": "faster-whisper",
+                "batch_size": 1,
+                "cached_tracks": 0,
+                "language": "en",
+                "seconds": 0.05,
+            },
+        )
+
+    monkeypatch.setattr(asr, "transcribe_tracks", fake_transcribe)
+
+    rc = cli.main(
+        [
+            "build",
+            "--epub",
+            src_epub,
+            "--audio",
+            str(opus_path),
+            "--out",
+            str(out_epub),
+            "--report",
+            str(report_path),
+            "--preset",
+            "apple-books",
+            "--no-cache",
+            "--no-sidecars",
+            "--quiet",
+        ]
+    )
+    assert rc == 0
+    with zipfile.ZipFile(out_epub) as archive:
+        names = archive.namelist()
+    assert any(name.endswith(".m4a") for name in names)
+    assert not any(name.endswith(".opus") for name in names)
+
+    capsys.readouterr()
+    rc = cli.main(
+        ["check", str(out_epub), "--a11y", "--preset", "apple-books", "--json"]
+    )
+    assert rc == 0
+    findings = json.loads(capsys.readouterr().out)
+    assert findings["ok"] is True
+    assert findings["accessibility"]["ok"] is True
+    assert findings["preset"]["ok"] is True
+
+
+def test_batch_and_watch_reject_explicit_proof_report_path(tmp_path):
+    shared_html = str(tmp_path / "shared.html")
+    batch_args = cli.build_parser().parse_args(
+        [
+            "batch",
+            "--library",
+            str(tmp_path),
+            "--out",
+            str(tmp_path / "out"),
+            "--proof-report",
+            shared_html,
+        ]
+    )
+    with pytest.raises(InputError, match="bare --proof-report"):
+        cli.run_batch_cmd(batch_args)
+
+    watch_args = cli.build_parser().parse_args(
+        [
+            "watch",
+            "--in",
+            str(tmp_path),
+            "--out",
+            str(tmp_path / "out"),
+            "--once",
+            "--proof-report",
+            shared_html,
+        ]
+    )
+    with pytest.raises(InputError, match="bare --proof-report"):
+        cli.run_watch_cmd(watch_args)
+
+
+def test_patch_cli_skip_doc_language_and_use_clip_times(tmp_path, monkeypatch):
+    seen: dict = {}
+
+    def fake_patch_epub(epub_path, audio_input, align_path, out_path, **kwargs):
+        seen["kwargs"] = kwargs
+        return {
+            "out": out_path,
+            "matched_sentences": 2,
+            "total_sentences": 2,
+            "overlays": 1,
+        }
+
+    monkeypatch.setattr(patch, "patch_epub", fake_patch_epub)
+    rc = cli.main(
+        [
+            "patch",
+            "--epub",
+            str(tmp_path / "book.epub"),
+            "--audio",
+            str(tmp_path / "book.mp3"),
+            "--align",
+            str(tmp_path / "align.json"),
+            "--out",
+            str(tmp_path / "out.epub"),
+            "--skip-doc",
+            "cover.xhtml",
+            "--skip-doc",
+            "toc.xhtml",
+            "--language",
+            "de",
+            "--use-clip-times",
+            "--audio-format",
+            "aac",
+            "--quiet",
+        ]
+    )
+    assert rc == 0
+    assert seen["kwargs"]["skip_docs"] == ("cover.xhtml", "toc.xhtml")
+    assert seen["kwargs"]["language"] == "de"
+    assert seen["kwargs"]["prefer_clip_times"] is True
+    assert seen["kwargs"]["audio_format"] == "aac"
+
+    seen.clear()
+    readalign.patch_book(
+        readalign.PatchOptions(
+            epub=str(tmp_path / "book.epub"),
+            audio=str(tmp_path / "book.mp3"),
+            align=str(tmp_path / "align.json"),
+            out=str(tmp_path / "out.epub"),
+            skip_doc=("cover.xhtml",),
+            language="fr",
+            prefer_clip_times=True,
+            quiet=True,
+        )
+    )
+    assert seen["kwargs"]["skip_docs"] == ("cover.xhtml",)
+    assert seen["kwargs"]["language"] == "fr"
+    assert seen["kwargs"]["prefer_clip_times"] is True
+
+
+def test_unmatched_skip_doc_surfaces_in_build_and_proof_reports(tmp_path, monkeypatch):
+    src_epub = build_epub(str(tmp_path / "book.epub"))
+    audio_file = tmp_path / "book.mp3"
+    audio_file.write_bytes(b"ID3" + b"\x00" * 64)
+    out_epub = tmp_path / "out.epub"
+    report_path = tmp_path / "report.json"
+    proof_dir = tmp_path / "proof-out"
+    _fake_audio_pipeline(monkeypatch, duration=60.0)
+
+    def fake_transcribe(tracks, **kwargs):
+        return _words_from_epub(src_epub), {
+            "device": "cpu",
+            "compute_type": "int8",
+            "model": kwargs["model_name"],
+            "backend": "faster-whisper",
+            "batch_size": 1,
+            "cached_tracks": 0,
+            "language": "en",
+            "seconds": 0.05,
+        }
+
+    monkeypatch.setattr(asr, "transcribe_tracks", fake_transcribe)
+
+    rc = cli.main(
+        [
+            "build",
+            "--epub",
+            src_epub,
+            "--audio",
+            str(audio_file),
+            "--out",
+            str(out_epub),
+            "--report",
+            str(report_path),
+            "--skip-doc",
+            "typo-missing.xhtml",
+            "--no-cache",
+            "--no-sidecars",
+            "--quiet",
+        ]
+    )
+    assert rc == 0
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    assert any("typo-missing.xhtml" in w for w in report["warnings"])
+
+    rc = cli.main(
+        [
+            "proof",
+            "--epub",
+            src_epub,
+            "--audio",
+            str(audio_file),
+            "--out-dir",
+            str(proof_dir),
+            "--skip-doc",
+            "typo-proof.xhtml",
+            "--no-cache",
+            "--quiet",
+        ]
+    )
+    assert rc == 0
+    proof_report = json.loads((proof_dir / "proof-report.json").read_text(encoding="utf-8"))
+    assert any("typo-proof.xhtml" in w for w in proof_report["report"]["warnings"])

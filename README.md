@@ -245,7 +245,7 @@ take precedence over this gate when more than one check fails.
 --beam-size N            whisper beam size (default: 5)
 --no-vad                 disable the voice-activity filter
 --audio-bitrate RATE     bitrate when audio has to be transcoded (default: 96k)
---audio-format auto|mp3  preserve supported codecs (default: auto), or use MP3 for compatibility
+--audio-format MODE      auto (default, preserves supported codecs), mp3, or aac (transcodes to .m4a)
 --split-chapters POLICY  split monolithic audio at embedded chapters or max duration:
                          auto, always, or never (default: auto)
 --max-track-minutes N    max minutes per prepared track before cutting at silence; 0 disables
@@ -348,7 +348,8 @@ SMIL serialization. Word-level sidecars include karaoke timestamps in WebVTT and
   Customize it with `--highlight-color` or `--highlight-css path/to/custom.css`.
 - `--accessibility-metadata` adds EPUB Accessibility 1.1 `schema:*` metadata entries.
 - `--preset apple-books` applies Apple Books Read Aloud metadata, FXL `rendition:` prefix
-  handling, and soft-blue highlight defaults.
+  handling, and soft-blue highlight defaults. With `--audio-format auto`, incompatible Opus inputs
+  are automatically transcoded to AAC `.m4a` so `check --a11y --preset apple-books` passes.
 - Audit outputs with `readalign check --a11y --preset apple-books book.epub` (also works with
   `--json`).
 
@@ -357,20 +358,25 @@ SMIL serialization. Word-level sidecars include karaoke timestamps in WebVTT and
 - **`readalign patch`**: rebuild overlays from an existing `align.json` without re-running ASR:
   `readalign patch --epub book.epub --audio audio/ --align align.json --out patched.epub`
   (accepts packaging flags including `--granularity`, `--audio-format`, `--highlight-color`,
-  `--highlight-css`, `--accessibility-metadata`, and `--preset`).
-- **`readalign proof`**: analyze narration discrepancies (omissions, substitutions, insertions,
-  long pauses) and write `proof.html`, `proof-report.json`, `pickups.md`, `pickups.csv`, and DAW
-  markers (`--daw reaper|audition|protools`) into `--out-dir`.
+  `--highlight-css`, `--accessibility-metadata`, `--preset`, plus `--skip-doc`, `--language`, and
+  `--use-clip-times` when editing `clip_begin`/`clip_end` instead of `start`/`end`).
+- **`readalign proof`**: open the Editorial Studio Proofing & Read-Along Workbench (`proof.html`)
+  alongside `proof-report.json`, `pickups.md`, `pickups.csv`, and DAW markers
+  (`--daw reaper|audition|protools`) in `--out-dir`. Features global token-stream diffing,
+  compound/hyphenation suppression, low-ASR-confidence tags, warm light/dark themes, a Read-Along
+  live view, clip/continuous playback transport, keyboard shortcuts, and client-side triage exports.
 - **`readalign batch`**: discover and build pairs from `--library`, `--ebooks` + `--audiobooks`,
   or `--manifest` into `--out` with `--resume`/`--no-resume`, `--fail-fast`, and `--summary`,
-  forwarding build flags.
-- **`readalign watch`**: poll `--in` for settled EPUB + audio pairs and build them into `--out`
-  (`--poll`, `--settle`, `--once`, `--state`, plus build flags).
-- **Document controls**: skip front/back matter with repeatable `--skip-doc PATTERN`, pin chapters
-  to audio tracks or time windows with `--chapters map.json`, and extract text from fixed-layout
-  EPUBs.
-- **Python API**: import `BuildOptions`, `BuildResult`, `build_book`, and `check_book` directly
-  from `readalign`.
+  forwarding build flags (use bare `--proof-report` for per-book HTML reports).
+- **`readalign watch`**: poll `--in` for settled EPUB + audio pairs (including nested folders) and
+  build them into `--out` (`--poll`, `--settle`, `--once`, `--state`, plus build flags; bare
+  `--proof-report` only).
+- **Document controls**: skip front/back matter with repeatable `--skip-doc PATTERN` (unmatched
+  patterns are reported as warnings), pin chapters to audio tracks or time windows with
+  `--chapters map.json`, and extract text from fixed-layout EPUBs.
+- **Python API**: import `BuildOptions`, `BuildResult`, `PatchOptions`, `ProofOptions`,
+  `build_book`, `check_book`, `patch_book`, `proof_book`, and `batch_build` directly from
+  `readalign`.
 - **Docker watch folder**: `Dockerfile` and `docker-compose.yml` run `readalign watch` against
   `/in`, `/out`, and `/cache`.
 - **Calibre plugin**: see `contrib/calibre-plugin/README.md` for installing the InterfaceAction

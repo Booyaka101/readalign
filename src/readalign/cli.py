@@ -65,9 +65,10 @@ def _add_asr_options(parser: argparse.ArgumentParser) -> None:
 def _add_packaging_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--granularity", choices=["sentence", "word"], default="sentence",
                         help="SMIL highlight granularity: sentence (default) or word")
-    parser.add_argument("--audio-format", choices=["auto", "mp3"], default="auto",
+    parser.add_argument("--audio-format", choices=["auto", "mp3", "aac"], default="auto",
                         help="embedded audio format: auto preserves supported codecs; mp3 avoids "
-                             "AAC/Opus decoder limitations (default: auto)")
+                             "AAC/Opus decoder limitations; aac transcodes to AAC .m4a "
+                             "(default: auto)")
     parser.add_argument("--audio-bitrate", default="96k",
                         help="bitrate used when audio has to be transcoded (default: 96k)")
     parser.add_argument("--split-chapters", choices=["auto", "always", "never"], default="auto",
@@ -161,6 +162,13 @@ def build_parser() -> argparse.ArgumentParser:
     patch.add_argument("--align", required=True, help="path to align.json from a previous build")
     patch.add_argument("--out", required=True, help="path of the patched EPUB to write")
     _add_packaging_options(patch)
+    patch.add_argument("--skip-doc", action="append", default=[], metavar="PATTERN",
+                       help="skip spine document matching href/filename/glob (repeatable)")
+    patch.add_argument("--language", default=None,
+                       help="ISO language code for sentence splitting (default: OPF language)")
+    patch.add_argument("--use-clip-times", dest="prefer_clip_times", action="store_true",
+                       default=False,
+                       help="prefer clip_begin/clip_end over start/end when both are present")
     patch.add_argument("--no-upgrade-epub2", dest="upgrade_epub2", action="store_false",
                        default=True,
                        help="refuse EPUB 2 input instead of upgrading it to EPUB 3 in memory")
@@ -388,6 +396,8 @@ def _load_book_package(args, log):
         log(f"  upgraded EPUB {package.source_epub_version} to EPUB {package.version} in memory")
     if package.skipped_docs:
         log(f"  skipped {len(package.skipped_docs)} document(s) via --skip-doc")
+    for pattern in getattr(package, "unmatched_skip_docs", ()):
+        log(f"  warning: --skip-doc pattern matched no spine document: {pattern}")
     sentences = [sentence for doc in package.docs for sentence in doc.sentences]
     if not sentences:
         raise InputError(
@@ -494,16 +504,18 @@ def run_build(args) -> int:
         if proof_report_path is not None:
             protected.append(proof_report_path)
         reserve_work_paths(work_dir, len(sources), protected)
+        allow_opus = not (preset == "apple-books" and args.audio_format == "auto")
         planned = plan_tracks(
             sources,
             audio_format=args.audio_format,
             split_chapters=args.split_chapters,
             max_track_minutes=args.max_track_minutes,
+            allow_opus=allow_opus,
         )
         reserve_work_paths(work_dir, len(planned), protected)
         tracks = prepare_tracks(
             sources, work_dir, args.audio_bitrate, log=log,
-            audio_format=args.audio_format, planned=planned,
+            audio_format=args.audio_format, allow_opus=allow_opus, planned=planned,
         )
         if args.dry_run:
             return _dry_run_plan(package, tracks, log)
@@ -564,6 +576,9 @@ def run_build(args) -> int:
             verification = run_epubcheck(out_path, verification_tool, log=log)
 
         stats = document_stats(package, result)
+        for pattern in getattr(package, "unmatched_skip_docs", ()):
+            warnings.append(f"--skip-doc pattern matched no spine document: {pattern}")
+        warnings.extend(getattr(result, "warnings", ()))
         for doc in package.docs:
             if doc.recovered:
                 warnings.append(f"{doc.href} had malformed XML and was parsed in recovery mode")
@@ -1062,6 +1077,9 @@ def run_patch(args) -> int:
         highlight_css=highlight_css,
         accessibility_metadata=bool(getattr(args, "accessibility_metadata", False)),
         preset=getattr(args, "preset", None),
+        skip_docs=tuple(getattr(args, "skip_doc", None) or ()),
+        language=getattr(args, "language", None),
+        prefer_clip_times=bool(getattr(args, "prefer_clip_times", False)),
         upgrade_epub2=args.upgrade_epub2,
         work_dir=args.work_dir,
         log=log,
@@ -1094,16 +1112,27 @@ def run_proof(args) -> int:
     require_ffmpeg()
     package, sentences = _load_book_package(args, log)
     sources = discover_inputs(args.audio)
+    warnings: list[str] = [
+        f"--skip-doc pattern matched no spine document: {pattern}"
+        for pattern in getattr(package, "unmatched_skip_docs", ())
+    ]
     work_dir = tempfile.mkdtemp(prefix="readalign-proof-")
     try:
         protected = [args.epub, *sources]
         reserve_work_paths(work_dir, len(sources), protected)
-        planned = plan_tracks(sources)
+        allow_opus = not (
+            getattr(args, "preset", None) == "apple-books"
+            and getattr(args, "audio_format", "auto") == "auto"
+        )
+        planned = plan_tracks(sources, allow_opus=allow_opus)
         reserve_work_paths(work_dir, len(planned), protected)
-        tracks = prepare_tracks(sources, work_dir, "96k", log=log, planned=planned)
+        tracks = prepare_tracks(
+            sources, work_dir, "96k", log=log, allow_opus=allow_opus, planned=planned
+        )
         words, asr_info, result, doc_hrefs, effective_language = _transcribe_and_align(
             args, package, sentences, tracks, work_dir, chapter_map=chapter_map, log=log
         )
+        warnings.extend(getattr(result, "warnings", ()))
         stats = document_stats(package, result)
         report = build_report(
             package,
@@ -1113,7 +1142,7 @@ def run_proof(args) -> int:
             output=out_dir,
             asr_info=asr_info,
             drift_threshold=DEFAULT_DRIFT,
-            warnings=[],
+            warnings=warnings,
             extras={
                 "asr_backend": asr_info.get("backend", getattr(args, "asr_backend", "auto")),
                 "batch_size": asr_info.get("batch_size", getattr(args, "batch_size", 1)),
@@ -1196,9 +1225,19 @@ def _build_fn_from_args(args, log):
     return _run_job
 
 
+def _validate_multi_book_proof_report(args, command: str) -> None:
+    proof_opt = getattr(args, "proof_report", None)
+    if proof_opt is not None and proof_opt != "auto":
+        raise InputError(
+            f"{command} only accepts bare --proof-report (auto per-book report), "
+            f"not an explicit path '{proof_opt}', to avoid overwriting one HTML file across books"
+        )
+
+
 def run_batch_cmd(args) -> int:
     from .batch import discover_pairs, run_batch
 
+    _validate_multi_book_proof_report(args, "batch")
     log = (lambda *_: None) if args.quiet else print
     jobs = discover_pairs(
         library_dir=args.library,
@@ -1222,6 +1261,7 @@ def run_batch_cmd(args) -> int:
 def run_watch_cmd(args) -> int:
     from .watch import run_watch
 
+    _validate_multi_book_proof_report(args, "watch")
     log = (lambda *_: None) if args.quiet else print
     result = run_watch(
         args.in_dir,
