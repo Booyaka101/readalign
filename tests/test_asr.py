@@ -446,3 +446,128 @@ def test_mlx_missing_dependency_mentions_asr_backend(monkeypatch):
         asr.transcribe_tracks(
             make_tracks([10.0]), model_name="tiny", backend="mlx", log=lambda *_: None
         )
+
+
+def _write_synthetic_wav(path, duration_s: float, bursts: list[tuple[float, float, float]]):
+    """Write a 16 kHz mono 16-bit PCM WAV with sine bursts ``(start, end, amplitude)``."""
+    import wave
+
+    import numpy as np
+
+    sr = 16000
+    n_samples = round(duration_s * sr)
+    t = np.arange(n_samples, dtype=np.float32) / sr
+    signal = np.zeros(n_samples, dtype=np.float32)
+    for b_start, b_end, amp in bursts:
+        i0 = max(0, min(n_samples, round(b_start * sr)))
+        i1 = max(i0, min(n_samples, round(b_end * sr)))
+        signal[i0:i1] += amp * np.sin(2.0 * np.pi * 440.0 * t[i0:i1])
+    pcm = np.clip(signal * 32767.0, -32768, 32767).astype("<i2")
+    with wave.open(str(path), "wb") as handle:
+        handle.setnchannels(1)
+        handle.setsampwidth(2)
+        handle.setframerate(sr)
+        handle.writeframes(pcm.tobytes())
+
+
+def test_snap_words_trims_leading_and_trailing_silence(tmp_path):
+    wav_path = tmp_path / "lead_trail.wav"
+    # 1.0s dead silence, speech burst at 2.00..2.40s, then dead silence until 4.0s.
+    _write_synthetic_wav(wav_path, 4.0, [(2.0, 2.4, 0.25)])
+    tracks = make_tracks([4.0])
+    tracks[0].wav_path = str(wav_path)
+
+    words = [asr.Word("Hello", 1.0, 3.2, 0.95)]
+    snapped = asr.snap_words_to_speech(words, tracks)
+    assert len(snapped) == 1
+    assert abs(snapped[0].start - 2.0) <= 0.030
+    assert abs(snapped[0].end - 2.4) <= 0.030
+    assert snapped[0].start < snapped[0].end <= 4.0
+
+
+def test_snap_words_splits_internal_pause_and_extends_prev_tail(tmp_path):
+    wav_path = tmp_path / "internal_pause.wav"
+    # Word 1 speaks 0.50..1.10s (cut early at 1.00s), 0.90s silence, Word 2 at 2.00..2.30s.
+    _write_synthetic_wav(wav_path, 3.5, [(0.5, 1.1, 0.25), (2.0, 2.3, 0.25)])
+    tracks = make_tracks([3.5])
+    tracks[0].wav_path = str(wav_path)
+
+    words = [
+        asr.Word("Fish", 0.5, 1.0, 0.95),
+        asr.Word("A", 1.0, 2.3, 0.90),
+    ]
+    snapped = asr.snap_words_to_speech(words, tracks)
+    assert abs(snapped[0].start - 0.5) <= 0.030
+    assert abs(snapped[0].end - 1.1) <= 0.035
+    assert abs(snapped[1].start - 2.0) <= 0.030
+    assert abs(snapped[1].end - 2.3) <= 0.030
+    assert snapped[0].end <= snapped[1].start
+
+
+def test_snap_words_shifts_wholly_silent_leading_word_to_burst_onset(tmp_path):
+    wav_path = tmp_path / "silent_lead.wav"
+    # Mirrors Aesop ra-1-1: "The" wholly in silence [0.50..1.10], burst starts at 1.25..1.80.
+    _write_synthetic_wav(wav_path, 3.0, [(1.25, 1.80, 0.25)])
+    tracks = make_tracks([3.0])
+    tracks[0].wav_path = str(wav_path)
+
+    words = [
+        asr.Word("The", 0.50, 1.10, 0.85),
+        asr.Word("Fisherman", 1.10, 1.80, 0.95),
+    ]
+    snapped = asr.snap_words_to_speech(words, tracks)
+    assert abs(snapped[0].start - 1.25) <= 0.030
+    assert snapped[0].start < snapped[0].end <= snapped[1].start < snapped[1].end <= 3.0
+
+
+def test_snap_words_leaves_clean_speech_and_no_wav_tracks_untouched(tmp_path):
+    wav_path = tmp_path / "clean.wav"
+    _write_synthetic_wav(wav_path, 3.0, [(0.50, 0.90, 0.25), (0.95, 1.40, 0.25)])
+    tracks = make_tracks([3.0])
+    tracks[0].wav_path = str(wav_path)
+
+    clean = [
+        asr.Word("hello", 0.49, 0.91, 0.99),
+        asr.Word("world", 0.94, 1.41, 0.99),
+    ]
+    snapped = asr.snap_words_to_speech(clean, tracks)
+    assert [(w.start, w.end) for w in snapped] == [(0.49, 0.91), (0.94, 1.41)]
+
+    # Tracks with no wav_path or missing file are completely untouched.
+    no_wav_tracks = make_tracks([3.0])
+    no_wav_tracks[0].wav_path = None
+    assert asr.snap_words_to_speech(clean, no_wav_tracks) == clean
+
+    missing_wav_tracks = make_tracks([3.0])
+    missing_wav_tracks[0].wav_path = str(tmp_path / "does_not_exist.wav")
+    assert asr.snap_words_to_speech(clean, missing_wav_tracks) == clean
+
+
+def test_transcribe_tracks_snaps_cached_transcripts_without_mutating_cache(monkeypatch, tmp_path):
+    wav_path = tmp_path / "cached_snap.wav"
+    _write_synthetic_wav(wav_path, 4.0, [(2.0, 2.5, 0.25)])
+    tracks = one_track(tmp_path)
+    tracks[0].duration = 4.0
+    tracks[0].wav_path = str(wav_path)
+
+    def fake_transcribe(model, track, count, settings, **_):
+        settings.language = settings.language or "en"
+        return [asr.Word("Hello", 1.0, 2.5, 0.95)]
+
+    monkeypatch.setattr(asr, "pick_device", lambda requested: ("cpu", "int8"))
+    monkeypatch.setattr(asr, "load_model", lambda *a: object())
+    monkeypatch.setattr(asr, "_transcribe_track", fake_transcribe)
+
+    cache = tmp_path / "cache"
+    first_words, first_info = run(tracks, cache)
+    assert first_info["cached_tracks"] == 0
+    assert abs(first_words[0].start - 2.0) <= 0.030
+
+    # Cache stores raw Whisper word (start=1.0), and cached reload snaps it again cleanly.
+    cache_file = next(cache.glob("*.json"))
+    raw_cached = json.loads(cache_file.read_text(encoding="utf-8"))
+    assert raw_cached["words"][0]["start"] == 1.0
+
+    second_words, second_info = run(tracks, cache)
+    assert second_info["cached_tracks"] == 1
+    assert abs(second_words[0].start - 2.0) <= 0.030

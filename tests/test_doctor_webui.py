@@ -325,6 +325,31 @@ class TestWebUiHelpers:
         assert "<kbd" not in btn_match.group(1)
         assert 'ev.key === "Enter"' in page
 
+    def test_studio_word_sync_precision_options_and_aligner_sync(self) -> None:
+        # No forced aligners installed: only built-in acoustic onset snap is offered.
+        base_doc = _fake_doctor()
+        page_none = webui.render_studio_html(session_token="tok", doctor_info=base_doc)
+        assert 'id="word-sync-precision-field"' in page_none
+        assert 'id="opt-sync-precision"' in page_none
+        assert "Acoustic onset snap (built-in)" in page_none
+        assert "MMS_FA phoneme sync (non-commercial)" not in page_none
+        assert "Qwen3 phoneme sync (Apache-2.0)" not in page_none
+        assert "syncPrecisionVisibility" in page_none
+        assert "setAligner" in page_none
+        assert "\u2014" not in page_none
+
+        # Both MMS_FA and Qwen3 installed: both appear cleanly alongside built-in snap.
+        both_doc = _fake_doctor()
+        both_doc["extras"] = {
+            "qwen3": {"installed": True},
+            "refine": {"installed": True},
+        }
+        page_both = webui.render_studio_html(session_token="tok", doctor_info=both_doc)
+        assert "Acoustic onset snap (built-in)" in page_both
+        assert "Qwen3 phoneme sync (Apache-2.0)" in page_both
+        assert "MMS_FA phoneme sync (non-commercial)" in page_both
+        assert "\u2014" not in page_both
+
     def test_free_port_fallback_when_port_occupied(self) -> None:
         first = webui.create_studio_server(port=0, doctor_fn=_fake_doctor)
         try:

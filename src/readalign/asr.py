@@ -17,14 +17,26 @@ import platform
 import site
 import sys
 import time
+import wave
 from dataclasses import asdict, dataclass
 
-from .audio import AudioTrack, read_wav_segment
+import numpy as np
+
+from .audio import AudioTrack, compute_rms_envelope, read_wav_segment
 from .errors import DependencyError
 from .fs import atomic_output
 
 _CUDA_READY = False
 SUPPORTED_BACKENDS = ("auto", "faster-whisper", "mlx")
+
+_SNAP_FRAME_MS = 10
+_SNAP_PAD_ONSET = 0.025
+_SNAP_PAD_OFFSET = 0.025
+_SNAP_MIN_TRIM_SILENCE = 0.030
+_SNAP_MIN_INTERNAL_SILENCE = 0.120
+_SNAP_MAX_SILENT_LOOKAHEAD = 1.20
+_SNAP_MAX_TAIL_BRIDGE = 0.040
+_SNAP_MAX_TAIL_EXTEND = 0.250
 
 
 def enable_cuda_libraries() -> None:
@@ -337,6 +349,247 @@ def _store_cached(
         log(f"  warning: could not write the transcript cache: {exc}")
 
 
+def _snap_track_words_to_rms(
+    track_words: list[Word],
+    rms: np.ndarray,
+    frame_dt: float,
+    duration: float,
+) -> list[Word]:
+    """Snap track-local word boundaries to real acoustic speech onsets and offsets."""
+    n_frames = rms.size
+    if not track_words or n_frames == 0 or frame_dt <= 0 or duration <= 0:
+        return list(track_words)
+
+    p15 = float(np.percentile(rms, 15))
+    p90 = float(np.percentile(rms, 90))
+    if not (math.isfinite(p15) and math.isfinite(p90)) or p90 < 1e-4:
+        return list(track_words)
+
+    base_floor = min(0.012, p90 * 0.2)
+    cap = min(0.06, max(0.015, p90 * 0.35))
+    thresh = min(cap, max(p15 * 3.5, base_floor))
+    active = rms >= thresh
+
+    min_gap_frames = max(1, round(_SNAP_MIN_INTERNAL_SILENCE / frame_dt))
+    max_tail_bridge = max(1, round(_SNAP_MAX_TAIL_BRIDGE / frame_dt))
+
+    starts = [
+        max(0.0, min(duration, float(w.start))) if math.isfinite(w.start) else 0.0
+        for w in track_words
+    ]
+    ends = [
+        max(starts[i], min(duration, float(w.end))) if math.isfinite(w.end) else starts[i]
+        for i, w in enumerate(track_words)
+    ]
+    silent_flags = [False] * len(track_words)
+
+    # Pass 1: split internal pause gaps and trim leading/trailing dead silence.
+    for i in range(len(track_words)):
+        s, e = starts[i], ends[i]
+        f0 = max(0, min(n_frames - 1, math.floor(s / frame_dt)))
+        f1 = max(f0 + 1, min(n_frames, math.ceil(e / frame_dt)))
+        idx = np.flatnonzero(active[f0:f1])
+        if idx.size == 0:
+            silent_flags[i] = True
+            continue
+
+        chosen_onset_frame = f0 + int(idx[0])
+        has_internal_gap = False
+        if idx.size >= 2:
+            diffs = np.diff(idx)
+            gap_positions = np.flatnonzero(diffs - 1 >= min_gap_frames)
+            for gp in reversed(gap_positions):
+                after_count = idx.size - (int(gp) + 1)
+                after_span = int(idx[-1]) - int(idx[gp + 1]) + 1
+                if after_count >= 2 or after_span >= 2:
+                    chosen_onset_frame = f0 + int(idx[gp + 1])
+                    has_internal_gap = True
+                    break
+
+        onset_t = chosen_onset_frame * frame_dt
+        offset_t = (f0 + int(idx[-1]) + 1) * frame_dt
+
+        new_s = s
+        if onset_t - s > _SNAP_MIN_TRIM_SILENCE:
+            new_s = max(s, onset_t - _SNAP_PAD_ONSET)
+        new_e = e
+        if e - offset_t > _SNAP_MIN_TRIM_SILENCE:
+            new_e = min(e, offset_t + _SNAP_PAD_OFFSET)
+        if new_e < new_s:
+            new_e = max(new_s, min(e, offset_t))
+
+        # When Whisper split early before a pause, extend the previous word across only its
+        # immediately contiguous trailing speech tail (never crossing silence into a breath).
+        if (
+            has_internal_gap
+            and i > 0
+            and not silent_flags[i - 1]
+            and s - ends[i - 1] <= 0.08
+            and int(idx[0]) <= 2
+        ):
+            tail_pos = int(idx[0])
+            for k in range(1, idx.size):
+                if f0 + int(idx[k]) >= chosen_onset_frame:
+                    break
+                if int(idx[k]) - tail_pos - 1 > max_tail_bridge:
+                    break
+                tail_pos = int(idx[k])
+            tail_end = min(
+                (f0 + tail_pos + 1) * frame_dt + _SNAP_PAD_OFFSET,
+                new_s,
+                ends[i - 1] + _SNAP_MAX_TAIL_EXTEND,
+            )
+            if tail_end > ends[i - 1]:
+                ends[i - 1] = tail_end
+
+        starts[i] = new_s
+        ends[i] = new_e
+
+    # Pass 2: shift wholly silent leading word(s) onto the next speech burst within 1.2s.
+    i = 0
+    count = len(track_words)
+    while i < count:
+        if not silent_flags[i]:
+            i += 1
+            continue
+        run_start = i
+        while i < count and silent_flags[i]:
+            i += 1
+        run_end = i
+
+        search_from = ends[run_end - 1]
+        search_to = min(duration, search_from + _SNAP_MAX_SILENT_LOOKAHEAD)
+        f_from = max(0, min(n_frames, math.floor(search_from / frame_dt)))
+        f_to = max(f_from, min(n_frames, math.ceil(search_to / frame_dt)))
+        burst_f: int | None = None
+        if f_to > f_from:
+            rel = np.flatnonzero(active[f_from:f_to])
+            for pos_idx in range(rel.size):
+                cand = f_from + int(rel[pos_idx])
+                win_end = min(n_frames, cand + 4)
+                if int(np.count_nonzero(active[cand:win_end])) >= 2:
+                    burst_f = cand
+                    break
+            if burst_f is None and rel.size > 0:
+                burst_f = f_from + int(rel[0])
+
+        if burst_f is None:
+            continue
+
+        burst_onset = max(0.0, burst_f * frame_dt - _SNAP_PAD_ONSET)
+        if run_start > 0:
+            burst_onset = max(burst_onset, ends[run_start - 1])
+
+        if run_end < count:
+            next_s = starts[run_end]
+            next_e = ends[run_end]
+            if burst_onset < next_s - 0.02:
+                avail = next_s - burst_onset
+                weights = [
+                    max(1, len(track_words[k].text.strip())) for k in range(run_start, run_end)
+                ]
+                total_w = sum(weights)
+                cursor = burst_onset
+                for k, wt in zip(range(run_start, run_end), weights, strict=True):
+                    span = avail * (wt / total_w)
+                    starts[k] = cursor
+                    ends[k] = cursor + span
+                    cursor += span
+            elif abs(burst_onset - next_s) <= 0.10 or burst_onset < next_e:
+                span_start = (
+                    min(burst_onset, next_s) if next_s >= burst_onset - 0.05 else burst_onset
+                )
+                span_end = max(span_start, next_e)
+                group = list(range(run_start, run_end + 1))
+                weights = [max(1, len(track_words[k].text.strip())) for k in group]
+                total_w = sum(weights)
+                cursor = span_start
+                for k, wt in zip(group, weights, strict=True):
+                    seg_dur = (span_end - span_start) * (wt / total_w)
+                    starts[k] = cursor
+                    ends[k] = cursor + seg_dur
+                    cursor += seg_dur
+        else:
+            avail = max(0.0, duration - burst_onset)
+            est = min(
+                avail,
+                sum(max(0.05, ends[k] - starts[k]) for k in range(run_start, run_end)),
+            )
+            weights = [max(1, len(track_words[k].text.strip())) for k in range(run_start, run_end)]
+            total_w = sum(weights)
+            cursor = burst_onset
+            for k, wt in zip(range(run_start, run_end), weights, strict=True):
+                span = est * (wt / total_w)
+                starts[k] = cursor
+                ends[k] = cursor + span
+                cursor += span
+
+    # Pass 3: guarantee finite, monotonic, track-clamped timestamps.
+    snapped: list[Word] = []
+    prev_end = 0.0
+    for idx_w, word in enumerate(track_words):
+        s = starts[idx_w] if math.isfinite(starts[idx_w]) else prev_end
+        e = ends[idx_w] if math.isfinite(ends[idx_w]) else s
+        s = max(prev_end, min(duration, max(0.0, s)))
+        e = max(s, min(duration, e))
+        snapped.append(Word(word.text, s, e, word.probability))
+        prev_end = e
+    return snapped
+
+
+def _snap_track_words(track_words: list[Word], track: AudioTrack) -> list[Word]:
+    """Refine track-local word timings against ``track.wav_path`` when available on disk."""
+    if not track_words or not track.wav_path or not os.path.isfile(track.wav_path):
+        return track_words
+    try:
+        rms, frame_dt = compute_rms_envelope(track.wav_path, frame_ms=_SNAP_FRAME_MS)
+    except (OSError, ValueError, EOFError, wave.Error):
+        return track_words
+    if rms.size == 0:
+        return track_words
+    return _snap_track_words_to_rms(track_words, rms, frame_dt, track.duration)
+
+
+def snap_words_to_speech(words: list[Word], tracks: list[AudioTrack]) -> list[Word]:
+    """Snap book-time word timestamps to real acoustic speech envelopes across tracks.
+
+    Tracks without a readable ``wav_path`` on disk are left untouched so synthetic unit tests
+    and non-WAV pipelines behave identically.
+    """
+    if not words or not tracks:
+        return list(words)
+    ordered_tracks = sorted(tracks, key=lambda t: (t.offset, t.index))
+    buckets: dict[int, list[Word]] = {track.index: [] for track in ordered_tracks}
+    for word in words:
+        owner = ordered_tracks[-1]
+        for track in ordered_tracks:
+            if word.start < track.end:
+                owner = track
+                break
+        buckets[owner.index].append(
+            Word(
+                word.text,
+                max(0.0, word.start - owner.offset),
+                max(0.0, word.end - owner.offset),
+                word.probability,
+            )
+        )
+
+    result: list[Word] = []
+    for track in ordered_tracks:
+        local = buckets[track.index]
+        if not local:
+            continue
+        local.sort(key=lambda w: (w.start, w.end))
+        refined = _snap_track_words(local, track)
+        result.extend(
+            Word(w.text, w.start + track.offset, w.end + track.offset, w.probability)
+            for w in refined
+        )
+    result.sort(key=lambda w: (w.start, w.end))
+    return result
+
+
 def transcribe_tracks(
     tracks: list[AudioTrack],
     *,
@@ -400,9 +653,10 @@ def transcribe_tracks(
             log(f"  [{track.index}/{len(tracks)}] {os.path.basename(track.source)}: "
                 f"{len(cached_words)} words from cache")
             settings.language = settings.language or cached_language
+            snapped_words = _snap_track_words(cached_words, track)
             words.extend(
                 Word(w.text, w.start + track.offset, w.end + track.offset, w.probability)
-                for w in cached_words
+                for w in snapped_words
             )
             info["cached_tracks"] += 1
             done += track.duration
@@ -452,9 +706,10 @@ def transcribe_tracks(
                     info["device"], info["compute_type"] = resolved_device, compute_type
                     info["cuda_fallback"] = str(exc)
         _store_cached(cache_dir, key, track_words, settings.language, log=log)
+        snapped_words = _snap_track_words(track_words, track)
         words.extend(
             Word(w.text, w.start + track.offset, w.end + track.offset, w.probability)
-            for w in track_words
+            for w in snapped_words
         )
         done += track.duration
 

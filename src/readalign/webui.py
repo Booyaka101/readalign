@@ -3308,6 +3308,7 @@ _STUDIO_JS = r"""
     inputMode: "upload",
     model: "large-v3-turbo",
     granularity: "sentence",
+    aligner: "",
     preset: "standard",
     daw: "reaper",
     uploads: { epub: null, audio: [] },
@@ -3419,6 +3420,7 @@ _STUDIO_JS = r"""
       idleStep4Desc.textContent = mode === "build" ? "SMIL + Proof" : "Pickups + DAW";
     }
     if (liveStep4Name) { liveStep4Name.textContent = mode === "build" ? "Package" : "Export"; }
+    syncPrecisionVisibility();
     updateRunReady();
   }
   modeButtons.forEach(function (btn) {
@@ -3486,12 +3488,64 @@ _STUDIO_JS = r"""
     });
   }
   var modelHintEl = document.getElementById("model-hint");
+  var syncPrecisionField = document.getElementById("word-sync-precision-field");
+  var syncPrecisionSelect = document.getElementById("opt-sync-precision");
+  var syncPrecisionHint = document.getElementById("sync-precision-hint");
+  var advAlignerSelect = document.getElementById("opt-aligner");
+
+  function syncPrecisionVisibility() {
+    if (!syncPrecisionField) { return; }
+    var show = state.mode === "build" && state.granularity === "word";
+    syncPrecisionField.classList.toggle("hidden", !show);
+  }
+
+  function updateSyncPrecisionHint(val) {
+    if (!syncPrecisionHint) { return; }
+    if (val === "qwen3") {
+      syncPrecisionHint.textContent = "Qwen3 phoneme boundaries (<30ms, Apache-2.0)";
+    } else if (val === "mms") {
+      syncPrecisionHint.textContent = "MMS_FA phoneme boundaries (<30ms, CC BY-NC 4.0)";
+    } else {
+      syncPrecisionHint.textContent = syncPrecisionHint.dataset.defaultHint ||
+        "Built-in acoustic onset snap (MIT)";
+    }
+  }
+
+  function setAligner(val) {
+    var clean = String(val || "").trim();
+    state.aligner = clean;
+    if (advAlignerSelect && advAlignerSelect.value !== clean) {
+      advAlignerSelect.value = clean;
+    }
+    if (syncPrecisionSelect) {
+      var hasOption = Array.prototype.some.call(syncPrecisionSelect.options, function (opt) {
+        return opt.value === clean;
+      });
+      if (hasOption && syncPrecisionSelect.value !== clean) {
+        syncPrecisionSelect.value = clean;
+      }
+    }
+    updateSyncPrecisionHint(clean);
+  }
+
+  if (syncPrecisionSelect) {
+    syncPrecisionSelect.addEventListener("change", function () {
+      setAligner(syncPrecisionSelect.value);
+    });
+  }
+  if (advAlignerSelect) {
+    advAlignerSelect.addEventListener("change", function () {
+      setAligner(advAlignerSelect.value);
+    });
+  }
+
   wireSegmented("[data-model]", "model", function (val) {
     state.model = val || "large-v3-turbo";
     if (modelHintEl) { modelHintEl.textContent = MODEL_HINTS[state.model] || state.model; }
   });
   wireSegmented("[data-granularity]", "granularity", function (val) {
     state.granularity = val || "sentence";
+    syncPrecisionVisibility();
   });
   wireSegmented("[data-preset]", "preset", function (val) {
     state.preset = val || "standard";
@@ -4086,7 +4140,7 @@ _STUDIO_JS = r"""
       accessibility_metadata: state.preset === "apple-books",
       proof_report: Boolean(proofEl && proofEl.checked),
       language: langEl ? langEl.value.trim() : "",
-      aligner: alignerEl ? alignerEl.value.trim() : "",
+      aligner: state.aligner || (alignerEl ? alignerEl.value.trim() : ""),
       daw: state.daw,
       long_pause_seconds: Number((pauseEl && pauseEl.value) || 2.5),
       skip_doc: skipEl ? skipEl.value.trim() : "",
@@ -4193,6 +4247,26 @@ def render_studio_html(
     ffmpeg_label = "FFMPEG OK" if ffmpeg_ok else "FFMPEG MISSING"
 
     doctor_text = format_doctor_report(doctor_info)
+    extras = doctor_info.get("extras") or {}
+    qwen3_installed = bool((extras.get("qwen3") or {}).get("installed"))
+    mms_installed = bool((extras.get("refine") or {}).get("installed"))
+    precision_options = ['<option value="" selected>Acoustic onset snap (built-in)</option>']
+    if qwen3_installed:
+        precision_options.append(
+            '<option value="qwen3">Qwen3 phoneme sync (Apache-2.0)</option>'
+        )
+    if mms_installed:
+        precision_options.append(
+            '<option value="mms">MMS_FA phoneme sync (non-commercial)</option>'
+        )
+    if qwen3_installed or mms_installed:
+        default_precision_hint = (
+            "Built-in acoustic snap trims leading silence; phoneme sync hits <30ms"
+        )
+    else:
+        default_precision_hint = (
+            "Built-in acoustic onset snap (MIT) \u00b7 install [qwen3] or [refine] for phoneme sync"
+        )
     audio_accept = ",".join(sorted(AUDIO_EXTENSIONS))
     config_payload = {
         "token": session_token,
@@ -4359,6 +4433,19 @@ def render_studio_html(
         'data-granularity="word">Word-by-word</button>'
         "</div>"
         "</div>\n"
+        '<div class="field hidden" id="word-sync-precision-field">'
+        '<label class="field-label" for="opt-sync-precision">Sync precision</label>'
+        '<div class="select-wrap">'
+        '<select id="opt-sync-precision" class="custom-select" '
+        'aria-label="Word sync precision">'
+        f'{"".join(precision_options)}'
+        "</select>"
+        f'{chevron_svg.format(cls="select-chevron")}'
+        "</div>"
+        f'<span class="field-hint" id="sync-precision-hint" '
+        f'data-default-hint="{html.escape(default_precision_hint, quote=True)}">'
+        f"{html.escape(default_precision_hint)}</span>"
+        "</div>\n"
         '<div class="field build-only">'
         '<span class="field-label">Format</span>'
         '<div class="seg-bar" role="group" aria-label="Output format preset">'
@@ -4430,7 +4517,7 @@ def render_studio_html(
         '<label class="field-label" for="opt-aligner">Forced aligner</label>'
         '<div class="select-wrap">'
         '<select id="opt-aligner" class="custom-select">'
-        '<option value="" selected>None (Whisper timestamps)</option>'
+        '<option value="" selected>Acoustic onset snap (built-in)</option>'
         '<option value="qwen3">Qwen3-ForcedAligner (recommended)</option>'
         '<option value="mms">MMS-300m (CC BY-NC 4.0)</option>'
         "</select>"

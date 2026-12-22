@@ -1088,6 +1088,9 @@ def test_proof_html_word_granularity_embeds_word_timings_and_omits_in_sentence_m
     assert "active-word" in word_html
     assert "requestAnimationFrame" in word_html
     assert "cancelAnimationFrame" in word_html
+    assert "wList[wFound].end + 0.06" in word_html
+    assert "wList[wFound].end + 0.2" not in word_html
+    assert "highlightActiveSentence(String(s.track_index), wStart)" in word_html
 
     word_match = re.search(
         r'<script id="readalign-data" type="application/json">(.*?)</script>',

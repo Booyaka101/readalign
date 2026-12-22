@@ -2965,6 +2965,7 @@ _JS = """
               clipStart = null;
               clipEnd = null;
               if (tpLabel) { tpLabel.textContent = (s.document || "") + "#" + (s.id || ""); }
+              highlightActiveSentence(String(s.track_index), wStart);
               seekTrack(String(s.track_index), wStart, true);
             });
             txtEl.appendChild(wSpan);
@@ -3062,7 +3063,7 @@ _JS = """
           wHi = wMid - 1;
         }
       }
-      if (wFound >= 0 && currentTime <= wList[wFound].end + 0.2) {
+      if (wFound >= 0 && currentTime <= wList[wFound].end + 0.06) {
         nextWord = wList[wFound].el;
       }
     }

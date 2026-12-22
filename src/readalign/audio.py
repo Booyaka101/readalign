@@ -478,6 +478,48 @@ def read_wav_segment(wav_path: str, start: float, end: float) -> np.ndarray:
     return np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
 
 
+def compute_rms_envelope(wav_path: str, frame_ms: int = 10) -> tuple[np.ndarray, float]:
+    """Compute a streaming per-frame RMS energy envelope from a 16-bit PCM WAV file.
+
+    Returns ``(rms, frame_dt)`` where ``rms`` is a 1-D float32 array in ``[0, 1]`` and
+    ``frame_dt`` is the frame hop duration in seconds. Streaming in chunks keeps peak
+    memory near 1 MB even for multi-hour tracks.
+    """
+    with wave.open(wav_path, "rb") as handle:
+        sample_rate = handle.getframerate()
+        channels = handle.getnchannels()
+        sampwidth = handle.getsampwidth()
+        total_frames = handle.getnframes()
+        if sample_rate <= 0 or total_frames <= 0 or sampwidth != 2 or channels < 1:
+            return np.empty(0, dtype=np.float32), frame_ms / 1000.0
+        hop = max(1, round(sample_rate * frame_ms / 1000.0))
+        frame_dt = hop / float(sample_rate)
+        chunk_samples = 6000 * hop  # ~60s per chunk
+        rms_chunks: list[np.ndarray] = []
+        leftover = np.empty(0, dtype=np.float32)
+        while True:
+            raw = handle.readframes(chunk_samples)
+            if not raw:
+                break
+            samples = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
+            if channels > 1:
+                usable = (samples.size // channels) * channels
+                samples = samples[:usable].reshape(-1, channels).mean(axis=1)
+            if leftover.size:
+                samples = np.concatenate((leftover, samples))
+            full_frames = samples.size // hop
+            if full_frames > 0:
+                matrix = samples[: full_frames * hop].reshape(full_frames, hop)
+                rms_chunks.append(np.sqrt(np.mean(matrix * matrix, axis=1)))
+            leftover = samples[full_frames * hop :]
+        if leftover.size >= max(1, hop // 2):
+            tail_rms = float(np.sqrt(np.mean(leftover * leftover)))
+            rms_chunks.append(np.array([tail_rms], dtype=np.float32))
+    if not rms_chunks:
+        return np.empty(0, dtype=np.float32), frame_dt
+    return np.concatenate(rms_chunks), frame_dt
+
+
 def detect_silences(
     wav_path: str, noise_db: int = -32, min_duration: float = 0.35
 ) -> list[tuple[float, float]]:
