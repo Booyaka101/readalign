@@ -8,8 +8,10 @@ import posixpath
 import shutil
 import tempfile
 from collections import defaultdict
+from collections.abc import Collection
 from urllib.parse import unquote
 
+from .a11y import _AUDIO_APPLE_BOOKS_OK
 from .align import (
     TimedSentence,
     TimedWord,
@@ -135,7 +137,7 @@ def load_align_json(path: str) -> dict:
         label = f"alignment[{index}]"
         if not isinstance(raw, dict):
             raise InputError(f"{label} must be a JSON object")
-        for required in ("id", "document", "start", "end"):
+        for required in ("id", "document"):
             if required not in raw:
                 raise InputError(f"{label} is missing required key '{required}'")
 
@@ -145,36 +147,46 @@ def load_align_json(path: str) -> dict:
         document = raw["document"]
         if not isinstance(document, str) or not document.strip():
             raise InputError(f"{label}.document must be a non-empty string")
-        start = _validate_non_negative_time(raw["start"], f"{label}.start")
-        end = _validate_non_negative_time(raw["end"], f"{label}.end")
-        if end <= start:
-            raise InputError(f"{label}.end ({end}) must be greater than start ({start})")
+
+        has_start = "start" in raw and raw["start"] is not None
+        has_end = "end" in raw and raw["end"] is not None
+        if has_start != has_end:
+            raise InputError(f"{label} must include both 'start' and 'end', or neither")
+
+        has_clip_begin = "clip_begin" in raw and raw["clip_begin"] is not None
+        has_clip_end = "clip_end" in raw and raw["clip_end"] is not None
+        if has_clip_begin != has_clip_end:
+            raise InputError(f"{label} must include both 'clip_begin' and 'clip_end', or neither")
+
+        if not has_start and not has_clip_begin:
+            raise InputError(
+                f"{label} must include either 'start'/'end' or 'clip_begin'/'clip_end'"
+            )
 
         row: dict = {
             "id": fragment_id.strip(),
             "document": document.strip(),
-            "start": start,
-            "end": end,
         }
+        if has_start:
+            start = _validate_non_negative_time(raw["start"], f"{label}.start")
+            end = _validate_non_negative_time(raw["end"], f"{label}.end")
+            if end <= start:
+                raise InputError(f"{label}.end ({end}) must be greater than start ({start})")
+            row["start"] = start
+            row["end"] = end
         if "audio" in raw and raw["audio"] is not None:
             if not isinstance(raw["audio"], str):
                 raise InputError(f"{label}.audio must be a string")
             row["audio"] = raw["audio"]
-        if "clip_begin" in raw and raw["clip_begin"] is not None:
-            row["clip_begin"] = _validate_non_negative_time(
-                raw["clip_begin"], f"{label}.clip_begin"
-            )
-        if "clip_end" in raw and raw["clip_end"] is not None:
-            row["clip_end"] = _validate_non_negative_time(raw["clip_end"], f"{label}.clip_end")
-        if (
-            "clip_begin" in row
-            and "clip_end" in row
-            and row["clip_end"] <= row["clip_begin"]
-        ):
-            raise InputError(
-                f"{label}.clip_end ({row['clip_end']}) must be greater than "
-                f"clip_begin ({row['clip_begin']})"
-            )
+        if has_clip_begin:
+            clip_begin = _validate_non_negative_time(raw["clip_begin"], f"{label}.clip_begin")
+            clip_end = _validate_non_negative_time(raw["clip_end"], f"{label}.clip_end")
+            if clip_end <= clip_begin:
+                raise InputError(
+                    f"{label}.clip_end ({clip_end}) must be greater than clip_begin ({clip_begin})"
+                )
+            row["clip_begin"] = clip_begin
+            row["clip_end"] = clip_end
         if "confidence" in raw and raw["confidence"] is not None:
             confidence = raw["confidence"]
             if not _is_finite_number(confidence) or not 0.0 <= float(confidence) <= 1.0:
@@ -227,7 +239,11 @@ def _resolve_row_track(
     tracks: list[AudioTrack],
     audio_index_by_href: dict[str, int],
     audio_offset_by_index: dict[int, float],
+    *,
+    prefer_clip_times: bool = False,
+    log=None,
 ) -> tuple[AudioTrack, float, float]:
+    emit = log if log is not None else (lambda *_: None)
     by_index = {track.index: track for track in tracks}
     by_name: dict[str, AudioTrack] = {}
     for track in tracks:
@@ -250,17 +266,119 @@ def _resolve_row_track(
             if mapped_index is not None:
                 matched_track = by_index.get(mapped_index)
 
+    has_global = "start" in row and "end" in row
+    has_clip = "clip_begin" in row and "clip_end" in row
     if matched_track is None:
-        matched_track = _track_for(tracks, row["start"])
+        if has_global:
+            matched_track = _track_for(tracks, row["start"])
+        else:
+            matched_track = tracks[0]
+            if len(tracks) > 1:
+                emit(
+                    f"warning: {row['id']}: clip-only row has no matching 'audio' ref; "
+                    f"assuming track {matched_track.index}"
+                )
 
-    start = row["start"]
-    end = row["end"]
-    if "clip_begin" in row and "clip_end" in row:
-        recorded_offset = audio_offset_by_index.get(matched_track.index)
-        if recorded_offset is not None and abs(recorded_offset - matched_track.offset) > 0.01:
-            start = matched_track.offset + row["clip_begin"]
-            end = matched_track.offset + row["clip_end"]
+    recorded_offset = audio_offset_by_index.get(matched_track.index)
+    effective_offset = matched_track.offset if recorded_offset is None else recorded_offset
+    use_clip = not has_global or (
+        has_clip
+        and (
+            prefer_clip_times
+            or (
+                recorded_offset is not None
+                and abs(recorded_offset - matched_track.offset) > 0.01
+            )
+        )
+    )
+    if use_clip:
+        start = matched_track.offset + row["clip_begin"]
+        end = matched_track.offset + row["clip_end"]
+    else:
+        start = row["start"]
+        end = row["end"]
+        if has_clip and (
+            abs((start - effective_offset) - row["clip_begin"]) > 0.02
+            or abs((end - effective_offset) - row["clip_end"]) > 0.02
+        ):
+            emit(
+                f"warning: {row['id']}: clip_begin/clip_end "
+                f"({row['clip_begin']:.3f}, {row['clip_end']:.3f}) disagree with start/end "
+                f"relative to track offset ({start - effective_offset:.3f}, "
+                f"{end - effective_offset:.3f}); using start/end "
+                "(pass prefer_clip_times=True / --use-clip-times to use clip times)"
+            )
+
+    if start < matched_track.offset - 0.01 or start >= matched_track.end:
+        resolved_track = _track_for(tracks, start)
+        if resolved_track.index != matched_track.index:
+            emit(
+                f"note: {row['id']}: start {start:.3f}s falls outside track "
+                f"{matched_track.index} [{matched_track.offset:.3f}, {matched_track.end:.3f}]; "
+                f"reassigning to track {resolved_track.index}"
+            )
+            matched_track = resolved_track
+
     return matched_track, start, end
+
+
+def _build_patched_word_timings(
+    raw_words: list[dict],
+    row: dict,
+    start: float,
+    end: float,
+    track_index: int,
+) -> list[TimedWord]:
+    """Build TimedWord list, rescaling smoothly when sentence bounds were edited."""
+    if not raw_words:
+        return []
+    shift = start - row["start"] if "start" in row else 0.0
+    shifted_starts = [word["start"] + shift for word in raw_words]
+    shifted_ends = [word["end"] + shift for word in raw_words]
+    orig_start = shifted_starts[0]
+    orig_end = shifted_ends[-1]
+    needs_rescale = abs(orig_start - start) > 0.01 or abs(orig_end - end) > 0.01
+
+    word_timings: list[TimedWord] = []
+    if needs_rescale:
+        orig_span = orig_end - orig_start
+        target_span = end - start
+        count = len(raw_words)
+        for word_pos, word in enumerate(raw_words):
+            if orig_span > 1e-6:
+                scale = target_span / orig_span
+                w_start = start + (shifted_starts[word_pos] - orig_start) * scale
+                w_end = start + (shifted_ends[word_pos] - orig_start) * scale
+            else:
+                step = target_span / count
+                w_start = start + word_pos * step
+                w_end = start + (word_pos + 1) * step
+            word_timings.append(
+                TimedWord(
+                    word_index=word_pos,
+                    text=word["text"],
+                    start=max(0.0, w_start),
+                    end=max(0.0, w_end),
+                    track_index=track_index,
+                    interpolated=bool(word.get("interpolated", False)),
+                    fragment_id=str(word.get("id", "")),
+                )
+            )
+        return word_timings
+
+    for word_pos, word in enumerate(raw_words):
+        word_timings.append(
+            TimedWord(
+                word_index=word_pos,
+                text=word["text"],
+                start=max(0.0, shifted_starts[word_pos]),
+                end=max(0.0, shifted_ends[word_pos]),
+                track_index=track_index,
+                interpolated=bool(word.get("interpolated", False)),
+                fragment_id=str(word.get("id", "")),
+            )
+        )
+    return word_timings
 
 
 def _match_rows(
@@ -268,6 +386,9 @@ def _match_rows(
     payload: dict,
     tracks: list[AudioTrack],
     granularity: str,
+    *,
+    prefer_clip_times: bool = False,
+    log=None,
 ) -> tuple[list[TimedSentence | None], dict[str, int]]:
     sentences = [sentence for doc in package.docs for sentence in doc.sentences]
     doc_key_to_index: dict[str, int] = {}
@@ -349,24 +470,17 @@ def _match_rows(
 
         sentence = sentences[slot_index]
         track, start, end = _resolve_row_track(
-            row, tracks, audio_index_by_href, audio_offset_by_index
+            row,
+            tracks,
+            audio_index_by_href,
+            audio_offset_by_index,
+            prefer_clip_times=prefer_clip_times,
+            log=log,
         )
         word_timings: list[TimedWord] = []
         raw_words = row.get("words")
         if raw_words:
-            shift = start - row["start"]
-            for word_pos, word in enumerate(raw_words):
-                word_timings.append(
-                    TimedWord(
-                        word_index=word_pos,
-                        text=word["text"],
-                        start=max(0.0, word["start"] + shift),
-                        end=max(0.0, word["end"] + shift),
-                        track_index=track.index,
-                        interpolated=bool(word.get("interpolated", False)),
-                        fragment_id=str(word.get("id", "")),
-                    )
-                )
+            word_timings = _build_patched_word_timings(raw_words, row, start, end, track.index)
             stats["word_timings_loaded"] += len(word_timings)
         elif granularity == "word":
             word_timings = _build_sentence_word_timings(sentence, start, end, {}, tracks)
@@ -406,6 +520,9 @@ def patch_epub(
     accessibility_metadata: bool = False,
     preset: str | None = None,
     upgrade_epub2: bool = True,
+    skip_docs: Collection[str] = (),
+    language: str | None = None,
+    prefer_clip_times: bool = False,
     work_dir: str | None = None,
     log=print,
 ) -> dict:
@@ -431,7 +548,12 @@ def patch_epub(
 
     payload = load_align_json(align_json_path)
     log(f"reading {epub_path}")
-    package = load_epub(epub_path, upgrade_epub2=upgrade_epub2)
+    package = load_epub(
+        epub_path,
+        upgrade_epub2=upgrade_epub2,
+        skip_docs=skip_docs,
+        language=language,
+    )
     sentences = [sentence for doc in package.docs for sentence in doc.sentences]
     if not sentences:
         raise InputError(f"{epub_path} has spine documents but no sentences to patch")
@@ -448,22 +570,44 @@ def patch_epub(
     try:
         protected = [epub_path, align_json_path, resolved_out, *sources]
         reserve_work_paths(active_work_dir, len(sources), protected)
+        effective_audio_format = audio_format
         planned = plan_tracks(
             sources,
-            audio_format=audio_format,
+            audio_format=effective_audio_format,
             split_chapters=split_chapters,
             max_track_minutes=max_track_minutes,
         )
+        if preset == "apple-books" and audio_format == "auto" and any(
+            item.media_type.lower() not in _AUDIO_APPLE_BOOKS_OK for item in planned
+        ):
+            log(
+                "note: apple-books preset requires MP3 or AAC audio; "
+                "transcoding incompatible input to MP3"
+            )
+            effective_audio_format = "mp3"
+            planned = plan_tracks(
+                sources,
+                audio_format=effective_audio_format,
+                split_chapters=split_chapters,
+                max_track_minutes=max_track_minutes,
+            )
         reserve_work_paths(active_work_dir, len(planned), protected)
         tracks = prepare_tracks(
             sources,
             active_work_dir,
             audio_bitrate,
             log=log,
-            audio_format=audio_format,
+            audio_format=effective_audio_format,
             planned=planned,
         )
-        timed_slots, stats = _match_rows(package, payload, tracks, granularity)
+        timed_slots, stats = _match_rows(
+            package,
+            payload,
+            tracks,
+            granularity,
+            prefer_clip_times=prefer_clip_times,
+            log=log,
+        )
         entries_by_doc: dict[str, list[TimedSentence]] = {}
         for entry in timed_slots:
             if entry is None:
