@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import math
 import os
 import posixpath
 import shutil
@@ -15,6 +14,7 @@ from .align import (
     TimedSentence,
     TimedWord,
     _build_sentence_word_timings,
+    _is_finite_number,
     _track_for,
     enforce_monotonic,
 )
@@ -24,10 +24,6 @@ from .errors import InputError
 from .fs import ensure_directory, same_path
 from .package import build_output, ensure_mimetype, validate_external_audio_base, write_epub
 from .smil import GRANULARITIES
-
-
-def _is_finite_number(value: object) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 
 
 def _validate_non_negative_time(value: object, label: str) -> float:
