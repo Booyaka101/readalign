@@ -473,5 +473,403 @@ def test_analyze_narration_handles_empty_alignment(tmp_path):
     result.timed = []
     analysis = analyze_narration([], words, result, tracks)
     assert analysis["summary"]["total_issues"] == 0
+    assert analysis["summary"]["low_asr_confidence"] == 0
     assert analysis["issues"] == []
+    assert analysis["sentences"] == []
     assert "No narration discrepancies detected." in export_pickups_markdown(analysis)
+
+
+def test_analyze_narration_boundary_substitution_and_overlapping_timestamps(tmp_path):
+    # Case (a): Aesop-style boundary mismatch ("Fisherman!" vs "Fishman." after sentence end).
+    epub_path = build_epub(
+        str(tmp_path / "aesop.epub"),
+        chapters=[
+            (
+                "Fable",
+                '<p>"Please spare me, Mr. Fisherman! '
+                'I am so small it is not worth carrying me."</p>',
+            )
+        ],
+    )
+    package = load_epub(epub_path)
+    sentences = [s for doc in package.docs for s in doc.sentences]
+    assert len(sentences) == 2
+
+    words = [
+        Word("Please", 1.0, 1.3, 0.95),
+        Word("spare", 1.35, 1.65, 0.95),
+        Word("me,", 1.7, 1.95, 0.95),
+        Word("Mr.", 2.0, 2.25, 0.95),
+        Word("Fishman.", 2.55, 3.0, 0.40),
+        Word("I", 3.3, 3.45, 0.96),
+        Word("am", 3.5, 3.65, 0.96),
+        Word("so", 3.7, 3.85, 0.96),
+        Word("small", 3.9, 4.2, 0.96),
+        Word("it", 4.25, 4.4, 0.96),
+        Word("is", 4.45, 4.6, 0.96),
+        Word("not", 4.65, 4.85, 0.96),
+        Word("worth", 4.9, 5.15, 0.96),
+        Word("carrying", 5.2, 5.6, 0.96),
+        Word("me.", 5.65, 5.9, 0.96),
+    ]
+    tracks = make_tracks([8.0])
+    result = align(sentences, words, tracks, log=lambda *_: None)
+    doc_hrefs = {idx: doc.href for idx, doc in enumerate(package.docs)}
+    analysis = analyze_narration(
+        sentences, words, result, tracks, doc_hrefs=doc_hrefs, min_confidence=0.75
+    )
+    assert len(analysis["issues"]) == 1
+    issue = analysis["issues"][0]
+    assert issue["kind"] == "substitution"
+    assert issue["book_text"] == "Fisherman!"
+    assert issue["spoken_text"] == "Fishman."
+    assert issue["context_before"] == '"Please spare me, Mr.'
+    assert issue["context_after"] == ""
+
+    # Case (b): 100% clean alignment with slightly overlapping ASR word timestamps.
+    overlap_epub = build_epub(
+        str(tmp_path / "overlap.epub"),
+        chapters=[("Overlap", "<p>One two three. Four five six.</p>")],
+    )
+    pkg2 = load_epub(overlap_epub)
+    sents2 = [s for doc in pkg2.docs for s in doc.sentences]
+    overlap_words = [
+        Word("One", 0.1, 0.5, 0.98),
+        Word("two", 0.6, 1.0, 0.98),
+        Word("three.", 1.8, 2.3, 0.98),
+        Word("Four", 2.1, 2.4, 0.98),
+        Word("five", 2.5, 2.8, 0.98),
+        Word("six.", 2.9, 3.2, 0.98),
+    ]
+    tracks2 = make_tracks([5.0])
+    res2 = align(sents2, overlap_words, tracks2, log=lambda *_: None)
+    analysis2 = analyze_narration(
+        sents2, overlap_words, res2, tracks2, doc_hrefs={0: pkg2.docs[0].href}
+    )
+    assert analysis2["issues"] == []
+
+
+def test_analyze_narration_suppresses_compound_and_hyphenated_spacing(tmp_path):
+    epub_path = build_epub(
+        str(tmp_path / "compounds.epub"),
+        chapters=[
+            (
+                "Compounds",
+                "<p>It is not worth while to wait in the farmyard. "
+                "The rooster stood on the hen-house, proud of his farmyard. "
+                "A farmyard bad habit.</p>",
+            )
+        ],
+    )
+    package = load_epub(epub_path)
+    sentences = [s for doc in package.docs for s in doc.sentences]
+    spoken_tokens = [
+        "It", "is", "not", "worthwhile", "to", "wait", "in", "the", "farm", "yard.",
+        "The", "rooster", "stood", "on", "the", "hen", "house,", "proud", "of", "his",
+        "farm", "yard.",
+        "A", "farm", "yard", "dead", "habit.",
+    ]
+    words = [
+        Word(tok, idx * 0.35 + 0.1, idx * 0.35 + 0.38, 0.95)
+        for idx, tok in enumerate(spoken_tokens)
+    ]
+    tracks = make_tracks([len(spoken_tokens) * 0.4 + 2.0])
+    result = align(sentences, words, tracks, log=lambda *_: None)
+    analysis = analyze_narration(
+        sentences, words, result, tracks, doc_hrefs={0: package.docs[0].href}
+    )
+    assert len(analysis["issues"]) == 1
+    assert analysis["issues"][0]["kind"] == "substitution"
+    assert analysis["issues"][0]["book_text"] == "bad"
+    assert analysis["issues"][0]["spoken_text"] == "dead"
+
+
+def test_analyze_narration_min_confidence_and_low_asr_tags(tmp_path):
+    epub_path = build_epub(
+        str(tmp_path / "conf.epub"),
+        chapters=[
+            (
+                "Conf",
+                "<p>The ship left early today. Quiet birds sang loudly. "
+                "Clear skies stayed bright.</p>",
+            )
+        ],
+    )
+    package = load_epub(epub_path)
+    sentences = [s for doc in package.docs for s in doc.sentences]
+    spoken = [
+        ("The", 0.95), ("boat", 0.22), ("left", 0.95), ("early", 0.95), ("today.", 0.95),
+        ("Quiet", 0.95), ("extra", 0.30), ("birds", 0.95), ("sang", 0.95),
+        ("Clear", 0.95), ("clouds", 0.92), ("stayed", 0.95), ("bright.", 0.95),
+    ]
+    words = [
+        Word(txt, i * 0.4 + 0.1, i * 0.4 + 0.38, prob)
+        for i, (txt, prob) in enumerate(spoken)
+    ]
+    tracks = make_tracks([len(spoken) * 0.5 + 2.0])
+    result = align(sentences, words, tracks, log=lambda *_: None)
+    analysis = analyze_narration(
+        sentences,
+        words,
+        result,
+        tracks,
+        min_confidence=0.75,
+        doc_hrefs={0: package.docs[0].href},
+    )
+    assert analysis["summary"]["low_asr_confidence"] == 2
+    by_spoken = {it["spoken_text"]: it for it in analysis["issues"]}
+    assert by_spoken["boat"]["asr_confidence"] == pytest.approx(0.22)
+    assert by_spoken["boat"]["low_asr_confidence"] is True
+    assert by_spoken["extra"]["low_asr_confidence"] is True
+    assert by_spoken["clouds"]["low_asr_confidence"] is False
+    omission = next(it for it in analysis["issues"] if it["kind"] == "omission")
+    assert omission["asr_confidence"] is None
+    assert omission["low_asr_confidence"] is False
+
+    md = export_pickups_markdown(analysis)
+    assert "Low ASR conf." in md
+    csv_text = export_pickups_csv(analysis)
+    rows = list(csv.DictReader(io.StringIO(csv_text)))
+    assert any(r["low_asr_confidence"] == "Low ASR conf." for r in rows)
+    aud = export_daw_markers(analysis, daw="audition")
+    assert "Low ASR conf." in aud
+    html_text = build_proof_html(_report(tmp_path, package, result, tracks), analysis["issues"])
+    assert "Low ASR conf." in html_text
+    assert 'data-low-asr="true"' in html_text
+    assert 'id="hide-low-asr"' in html_text
+
+
+def test_split_track_source_offset_consistency_and_pause_boundaries(tmp_path):
+    # Split-chapter monolithic track: source_offset=120.0 must be included once everywhere.
+    epub_path = build_epub(
+        str(tmp_path / "split.epub"),
+        chapters=[
+            ("Ch1", "<p>The ship left the harbour at dawn. Sailors checked every line.</p>"),
+            ("Ch2", "<p>Morning arrived over calm water. The voyage continued smoothly.</p>"),
+        ],
+    )
+    package = load_epub(epub_path)
+    sentences = [s for doc in package.docs for s in doc.sentences]
+    words: list[Word] = []
+    t = 12.0
+    for s_idx, sent in enumerate(sentences):
+        if s_idx == 2:
+            # 4.0s pause across chapter boundary (doc 0 -> doc 1) must NOT be flagged.
+            t += 4.0
+        for w_idx, tok in enumerate(sent.words):
+            spoken = "pier" if (s_idx == 0 and tok == "harbour") else tok
+            if s_idx == 3 and w_idx == 2:
+                # 3.5s pause mid-sentence in same file and chapter MUST be flagged.
+                t += 3.5
+            words.append(Word(spoken, t, t + 0.3, 0.94))
+            t += 0.35
+        t += 0.25
+
+    mono_audio = tmp_path / "mono.m4b"
+    mono_audio.write_bytes(b"fake-m4b")
+    tracks = make_tracks([t + 5.0])
+    tracks[0].source = str(mono_audio)
+    tracks[0].offset = 10.0
+    tracks[0].source_offset = 120.0
+    result = align(sentences, words, tracks, log=lambda *_: None)
+    doc_hrefs = {idx: doc.href for idx, doc in enumerate(package.docs)}
+    analysis = analyze_narration(
+        sentences, words, result, tracks, long_pause_seconds=2.5, doc_hrefs=doc_hrefs
+    )
+
+    pauses = [it for it in analysis["issues"] if it["kind"] == "long_pause"]
+    assert len(pauses) == 1
+    assert pauses[0]["document"] == "chapter2.xhtml"
+
+    sub = next(it for it in analysis["issues"] if it["kind"] == "substitution")
+    expected_track_time = round((sub["book_time"] - 10.0) + 120.0, 3)
+    assert sub["track_time"] == pytest.approx(expected_track_time)
+
+    bundle = write_proof_bundle(str(tmp_path / "bundle"), analysis, daw="audition")
+    json_data = json.loads(Path(bundle["json"]).read_text(encoding="utf-8"))
+    json_sub = next(it for it in json_data["analysis"]["issues"] if it["kind"] == "substitution")
+    assert json_sub["track_time"] == pytest.approx(expected_track_time)
+    assert f"{expected_track_time:.3f}" in Path(bundle["html"]).read_text(encoding="utf-8")
+    # Never double-add source_offset (would be +240.0).
+    assert f"{expected_track_time + 120.0:.3f}" not in Path(bundle["html"]).read_text("utf-8")
+    assert f"{expected_track_time}" in Path(bundle["csv"]).read_text(encoding="utf-8")
+    assert "0:02:" in Path(bundle["markdown"]).read_text(encoding="utf-8")
+    assert "mono.m4b @ 0:02:" in Path(bundle["markers"]).read_text(encoding="utf-8")
+
+    # Multi-file pause across two different audio files must NEVER be flagged.
+    multi_epub = build_epub(
+        str(tmp_path / "multi.epub"),
+        chapters=[("One", "<p>First sentence here. Second sentence follows.</p>")],
+    )
+    mpkg = load_epub(multi_epub)
+    msents = [s for doc in mpkg.docs for s in doc.sentences]
+    mwords = [
+        Word("First", 1.0, 1.3, 0.95),
+        Word("sentence", 1.4, 1.7, 0.95),
+        Word("here.", 1.8, 2.1, 0.95),
+        Word("Second", 6.5, 6.8, 0.95),
+        Word("sentence", 6.9, 7.2, 0.95),
+        Word("follows.", 7.3, 7.6, 0.95),
+    ]
+    mtracks = make_tracks([5.0, 5.0])
+    mtracks[0].source = str(tmp_path / "part1.mp3")
+    mtracks[1].source = str(tmp_path / "part2.mp3")
+    mres = align(msents, mwords, mtracks, log=lambda *_: None)
+    manalysis = analyze_narration(
+        msents, mwords, mres, mtracks, long_pause_seconds=2.5, doc_hrefs={0: mpkg.docs[0].href}
+    )
+    assert [it for it in manalysis["issues"] if it["kind"] == "long_pause"] == []
+
+
+def test_proof_html_renders_inline_pause_chip_never_no_text(tmp_path):
+    package, _, _, tracks, result = _prepared(tmp_path)
+    report = _report(tmp_path, package, result, tracks)
+    issues = [
+        {
+            "id": "P-0001",
+            "kind": "long_pause",
+            "document": "chapter1.xhtml",
+            "sentence_id": "ra-1-2",
+            "track_index": 1,
+            "audio_file": "part001.mp3",
+            "book_time": 12.0,
+            "track_time": 12.0,
+            "duration": 3.15,
+            "book_text": "",
+            "spoken_text": "",
+            "context": "...caught a small fish. [pause 3.15s] A Fisherman...",
+            "context_before": "...caught a small fish.",
+            "context_after": "A Fisherman...",
+        },
+        {
+            "id": "P-0002",
+            "kind": "long_pause",
+            "document": "chapter1.xhtml",
+            "sentence_id": "ra-1-3",
+            "track_index": 1,
+            "audio_file": "part001.mp3",
+            "book_time": 22.0,
+            "track_time": 22.0,
+            "duration": 2.8,
+            "book_text": "",
+            "spoken_text": "",
+            "context": "...legacy end [pause 2.80s] legacy start...",
+        },
+    ]
+    page = build_proof_html(report, issues)
+    assert '<span class="pause-chip">3.15s pause</span>' in page
+    assert '<span class="pause-chip">2.80s pause</span>' in page
+    assert "caught a small fish." in page
+    assert "legacy end" in page and "legacy start..." in page
+    assert "(no text)" not in page
+
+
+def test_proof_html_embeds_safe_json_and_readalong_sentences(tmp_path):
+    package, sentences, words, tracks, result = _prepared(tmp_path)
+    report = _report(tmp_path, package, result, tracks)
+
+    # Zero flagged issues with sentences auto-opens Read-Along tab.
+    report_path = tmp_path / "zero-issues.html"
+    write_proof_report(
+        str(report_path),
+        package=package,
+        result=result,
+        tracks=tracks,
+        asr_words=words,
+        report=report,
+    )
+    html_text = report_path.read_text(encoding="utf-8")
+    data_match = re.search(
+        r'<script id="readalign-data" type="application/json">(.*?)</script>',
+        html_text,
+        re.DOTALL,
+    )
+    assert data_match is not None
+    payload = json.loads(data_match.group(1))
+    assert payload["meta"]["default_tab"] == "readalong"
+    assert len(payload["sentences"]) == len(result.timed)
+
+    # Bundle also embeds sentences from analyze_narration.
+    doc_hrefs = {idx: doc.href for idx, doc in enumerate(package.docs)}
+    analysis = analyze_narration(sentences, words, result, tracks, doc_hrefs=doc_hrefs)
+    bundle = write_proof_bundle(str(tmp_path / "bundle"), analysis, report=report)
+    bundle_html = Path(bundle["html"]).read_text(encoding="utf-8")
+    b_match = re.search(
+        r'<script id="readalign-data" type="application/json">(.*?)</script>',
+        bundle_html,
+        re.DOTALL,
+    )
+    assert b_match is not None
+    b_payload = json.loads(b_match.group(1))
+    assert len(b_payload["sentences"]) == len(result.timed)
+
+    # XSS payload is safely escaped in both SSR HTML and embedded JSON.
+    xss = '</script><script>alert("xss")</script><img src=x onerror=alert(1)>'
+    xss_page = build_proof_html(
+        report,
+        [
+            {
+                "id": "P-0001",
+                "kind": "substitution",
+                "document": "c1.xhtml",
+                "sentence_id": "s1",
+                "track_index": 1,
+                "audio_file": "a.mp3",
+                "book_time": 1.0,
+                "track_time": 1.0,
+                "duration": 0.5,
+                "book_text": xss,
+                "spoken_text": "safe",
+                "context": xss,
+            }
+        ],
+        title=xss,
+        sentences=[
+            {
+                "id": "s1",
+                "document": "c1.xhtml",
+                "doc_index": 0,
+                "text": xss,
+                "track_index": 1,
+                "audio_file": "a.mp3",
+                "book_time": 1.0,
+                "track_time": 1.0,
+                "duration": 1.0,
+            }
+        ],
+    )
+    assert "<script>alert(" not in xss_page
+    assert "<img src=x" not in xss_page
+    xss_match = re.search(
+        r'<script id="readalign-data" type="application/json">(.*?)</script>',
+        xss_page,
+        re.DOTALL,
+    )
+    assert xss_match is not None
+    assert json.loads(xss_match.group(1))["meta"]["title"] == xss
+
+
+def test_proof_html_theme_toggle_triage_and_exports_syntax_valid(tmp_path):
+    package, _, _, tracks, result = _prepared(tmp_path)
+    report = _report(tmp_path, package, result, tracks)
+    page = build_proof_html(report, [], audio_sources={1: "audio/p1.mp3"})
+    assert "#faf9f5" in page and "#141412" in page
+    assert "#0f172a" not in page.lower() and "#1e293b" not in page.lower()
+    assert 'data-action="toggle-theme"' in page
+    assert 'data-theme="dark"' in page
+    assert "PRE_ROLL = 0.6" in page
+    assert "POST_ROLL = 0.6" in page
+    assert "pickups-confirmed.md" in page
+    assert "pickups-confirmed.csv" in page
+    assert "markers-reaper.csv" in page
+    assert "onclick=" not in page.lower()
+    assert "\u2014" not in page
+
+    node = shutil.which("node")
+    if node:
+        script_match = re.search(r"<script>(.*?)</script>", page, re.DOTALL)
+        assert script_match is not None
+        js_file = tmp_path / "studio-check.js"
+        js_file.write_text(script_match.group(1), encoding="utf-8")
+        proc = subprocess.run([node, "--check", str(js_file)], capture_output=True, text=True)
+        assert proc.returncode == 0, proc.stderr
