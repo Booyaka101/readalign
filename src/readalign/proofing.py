@@ -1290,6 +1290,18 @@ button, input, select { font: inherit; color: inherit; }
   flex-wrap: wrap;
   margin-bottom: 12px;
 }
+.toolbar-stacked {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+}
+.toolbar-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.toolbar-row .filter-group { min-width: 0; }
 .filter-group {
   display: flex;
   align-items: center;
@@ -1314,12 +1326,6 @@ button, input, select { font: inherit; color: inherit; }
   color: #ffffff;
   border-color: var(--accent);
 }
-.toolbar-sep {
-  width: 1px;
-  height: 20px;
-  background: var(--border);
-  margin: 0 2px;
-}
 .toggle-chip {
   display: inline-flex;
   align-items: center;
@@ -1343,12 +1349,13 @@ button, input, select { font: inherit; color: inherit; }
 }
 .search {
   margin-left: auto;
+  flex: 0 1 240px;
   border: 1px solid var(--border);
   background: var(--surface);
   color: var(--ink);
   border-radius: 6px;
   padding: 5px 10px;
-  min-width: 200px;
+  min-width: 180px;
   font-size: 0.82rem;
 }
 .search:focus, .issue-note:focus {
@@ -1369,7 +1376,7 @@ button, input, select { font: inherit; color: inherit; }
   padding: 11px 14px;
   border-bottom: 1px solid var(--border);
   border-left: 3px solid var(--border-strong);
-  transition: background 0.1s ease, opacity 0.12s ease;
+  transition: opacity 0.12s ease;
 }
 .issue:last-child { border-bottom: 0; }
 .issue[data-kind="omission"], .issue[data-kind="unaligned"] { border-left-color: var(--crimson); }
@@ -1564,9 +1571,7 @@ button, input, select { font: inherit; color: inherit; }
   overflow: hidden;
 }
 .ra-group-head {
-  position: sticky;
-  top: 94px;
-  z-index: 10;
+  position: static;
   display: flex;
   justify-content: space-between;
   align-items: center;
@@ -1776,7 +1781,7 @@ kbd {
 @media (max-width: 720px) {
   .issue { grid-template-columns: 1fr; }
   .ra-row { grid-template-columns: 1fr; gap: 4px; }
-  .search { margin-left: 0; width: 100%; }
+  .search { margin-left: 0; width: 100%; flex: 1 1 100%; }
 }
 """
 
@@ -3119,9 +3124,12 @@ def build_proof_html(
         "</header>\n"
         '<main class="workspace">\n'
         f'<section id="view-issues" class="{issues_view_cls.strip()}">\n'
-        '<div class="toolbar">\n'
+        '<div class="toolbar toolbar-stacked">\n'
+        '<div class="toolbar-row">\n'
         f'<div class="filter-group">{"".join(filter_buttons)}</div>\n'
-        '<span class="toolbar-sep" aria-hidden="true"></span>\n'
+        '<input id="search-input" class="search" type="search" placeholder="Search... (/)">\n'
+        "</div>\n"
+        '<div class="toolbar-row">\n'
         '<div class="filter-group">'
         '<button type="button" class="triage-btn active" data-triage-filter="all">All</button>'
         '<button type="button" class="triage-btn" data-triage-filter="open">Open</button>'
@@ -3131,7 +3139,7 @@ def build_proof_html(
         "</div>\n"
         f"{low_asr_toggle_html}\n"
         f"{doc_select_html}\n"
-        '<input id="search-input" class="search" type="search" placeholder="Search... (/)">\n'
+        "</div>\n"
         "</div>\n"
         f'<section id="issues">{body_list}</section>\n'
         "</section>\n"
