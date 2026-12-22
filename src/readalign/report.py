@@ -134,6 +134,28 @@ def write_report(path: str, report: dict) -> None:
     write_text(path, json.dumps(report, ensure_ascii=False, indent=2) + "\n")
 
 
+def report_metrics(report: dict) -> dict:
+    """Extract normalized summary metrics from a report payload for display layers."""
+    coverage = report.get("coverage", {})
+    drift = report.get("drift", {})
+    sentences = int(coverage.get("sentences", 0) or 0)
+    aligned = int(coverage.get("aligned", 0) or 0)
+    return {
+        "sentences": sentences,
+        "aligned": aligned,
+        "unaligned": int(coverage.get("unaligned", max(0, sentences - aligned)) or 0),
+        "coverage_rate": aligned / sentences if sentences else 0.0,
+        "interpolated": int(coverage.get("interpolated", 0) or 0),
+        "low_confidence": int(coverage.get("low_confidence", 0) or 0),
+        "token_match_rate": float(coverage.get("token_match_rate", 0.0) or 0.0),
+        "max_drift": float(drift.get("max", 0.0) or 0.0),
+        "p95_drift": float(drift.get("p95", 0.0) or 0.0),
+        "drift_threshold": float(drift.get("threshold", 2.5) or 2.5),
+        "within_threshold": bool(drift.get("within_threshold", True)),
+        "unaligned_regions": len(report.get("unaligned_regions", []) or []),
+    }
+
+
 def format_summary(report: dict) -> str:
     coverage = report["coverage"]
     drift = report["drift"]
