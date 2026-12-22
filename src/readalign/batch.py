@@ -12,11 +12,11 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from .api import BuildOptions, BuildResult, build_book
-from .audio import natural_key
+from .audio import AUDIO_EXTENSIONS, natural_key
 from .errors import InputError
 from .fs import ensure_directory, write_text
 
-SUPPORTED_AUDIO_EXTENSIONS = frozenset({".m4b", ".mp3", ".opus", ".m4a", ".flac"})
+SUPPORTED_AUDIO_EXTENSIONS = frozenset(AUDIO_EXTENSIONS)
 MIN_TOKEN_OVERLAP = 0.8
 
 _PUNCT_RE = re.compile(r"[\W_]+", flags=re.UNICODE)
@@ -88,9 +88,10 @@ def pick_audio_target(folder: str) -> str | None:
         return folder
 
     nested: list[str] = []
-    for root, _dirs, files in os.walk(folder):
+    for root, dirs, files in os.walk(folder):
+        dirs[:] = sorted((name for name in dirs if not name.startswith(".")), key=natural_key)
         for name in files:
-            if is_audio_file(name):
+            if not name.startswith(".") and is_audio_file(name):
                 nested.append(os.path.join(root, name))
     nested.sort(key=natural_key)
     if len(nested) == 1:
@@ -137,10 +138,18 @@ def _discover_from_manifest(manifest_path: str, out_dir: str) -> list[BatchJob]:
     ext = os.path.splitext(manifest_path)[1].lower()
 
     if ext == ".json":
-        with open(manifest_path, encoding="utf-8") as handle:
-            raw = json.load(handle)
+        try:
+            with open(manifest_path, encoding="utf-8") as handle:
+                raw = json.load(handle)
+        except (json.JSONDecodeError, UnicodeDecodeError, OSError) as exc:
+            raise InputError(f"failed to read JSON manifest {manifest_path}: {exc}") from exc
         if isinstance(raw, dict):
-            rows = raw.get("jobs") or raw.get("books")
+            if "jobs" in raw:
+                rows = raw["jobs"]
+            elif "books" in raw:
+                rows = raw["books"]
+            else:
+                rows = None
             if not isinstance(rows, list):
                 raise InputError(
                     "JSON manifest must be a list or contain a 'jobs'/'books' list: "
@@ -151,8 +160,11 @@ def _discover_from_manifest(manifest_path: str, out_dir: str) -> list[BatchJob]:
         else:
             raise InputError(f"JSON manifest must contain a list of book entries: {manifest_path}")
     elif ext == ".csv":
-        with open(manifest_path, encoding="utf-8", newline="") as handle:
-            rows = list(csv.DictReader(handle))
+        try:
+            with open(manifest_path, encoding="utf-8", newline="") as handle:
+                rows = list(csv.DictReader(handle))
+        except (csv.Error, UnicodeDecodeError, OSError) as exc:
+            raise InputError(f"failed to read CSV manifest {manifest_path}: {exc}") from exc
     else:
         raise InputError(f"manifest must be a .csv or .json file: {manifest_path}")
 
@@ -226,6 +238,34 @@ def pair_stem_files(epubs: list[str], audios: list[str]) -> list[tuple[str, str,
     ]
 
 
+def _dir_has_epub(folder: str) -> bool:
+    """Return True when ``folder`` or any non-hidden descendant contains an EPUB."""
+    for _root, dirs, files in os.walk(folder):
+        dirs[:] = [name for name in dirs if not name.startswith(".")]
+        if any(not name.startswith(".") and name.lower().endswith(".epub") for name in files):
+            return True
+    return False
+
+
+def resolve_folder_audio(root: str, dirs: list[str], direct_audio: list[str]) -> str | None:
+    """Choose the audio target for a book folder without claiming child book folders."""
+    if len(direct_audio) == 1:
+        return direct_audio[0]
+    if len(direct_audio) > 1:
+        return root
+
+    child_audio_dirs: list[str] = []
+    for child in dirs:
+        if child.startswith("."):
+            continue
+        child_path = os.path.join(root, child)
+        if not _dir_has_epub(child_path) and pick_audio_target(child_path):
+            child_audio_dirs.append(child_path)
+    if len(child_audio_dirs) == 1:
+        return pick_audio_target(child_audio_dirs[0])
+    return None
+
+
 def _discover_from_library(library_dir: str, out_dir: str) -> list[BatchJob]:
     if not os.path.isdir(library_dir):
         raise InputError(f"library directory not found: {library_dir}")
@@ -233,15 +273,23 @@ def _discover_from_library(library_dir: str, out_dir: str) -> list[BatchJob]:
     jobs: list[BatchJob] = []
     used_ids: set[str] = set()
     for root, dirs, files in os.walk(library_dir):
-        dirs.sort(key=natural_key)
+        dirs[:] = sorted((name for name in dirs if not name.startswith(".")), key=natural_key)
         epubs = sorted(
-            (os.path.join(root, name) for name in files if name.lower().endswith(".epub")),
+            (
+                os.path.join(root, name)
+                for name in files
+                if not name.startswith(".") and name.lower().endswith(".epub")
+            ),
             key=natural_key,
         )
         if not epubs:
             continue
         direct_audio = sorted(
-            (os.path.join(root, name) for name in files if is_audio_file(name)),
+            (
+                os.path.join(root, name)
+                for name in files
+                if not name.startswith(".") and is_audio_file(name)
+            ),
             key=natural_key,
         )
         if len(epubs) >= 2 and direct_audio:
@@ -253,24 +301,7 @@ def _discover_from_library(library_dir: str, out_dir: str) -> list[BatchJob]:
             if os.path.abspath(root) == os.path.abspath(library_dir):
                 continue
 
-        audio_target: str | None = None
-        if len(direct_audio) == 1:
-            audio_target = direct_audio[0]
-        elif len(direct_audio) > 1:
-            audio_target = root
-        else:
-            # Support book folders with audio placed in child subfolder(s) without EPUBs.
-            child_audio_dirs: list[str] = []
-            for child in dirs:
-                child_path = os.path.join(root, child)
-                has_child_epub = any(
-                    item.lower().endswith(".epub") for item in os.listdir(child_path)
-                )
-                if not has_child_epub and pick_audio_target(child_path):
-                    child_audio_dirs.append(child_path)
-            if len(child_audio_dirs) == 1:
-                audio_target = pick_audio_target(child_audio_dirs[0])
-
+        audio_target = resolve_folder_audio(root, dirs, direct_audio)
         if audio_target is None:
             continue
 

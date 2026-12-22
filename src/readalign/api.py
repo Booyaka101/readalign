@@ -11,6 +11,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from . import cli
+from .errors import InputError
 
 LogCallback = Callable[..., object]
 
@@ -154,20 +155,100 @@ def _load_json_if_present(path: str) -> dict | None:
     return data if isinstance(data, dict) else None
 
 
+@dataclass(slots=True)
+class PatchOptions:
+    """Configuration for rebuilding EPUB overlays from align.json via :func:`patch_book`."""
+
+    epub: str
+    audio: str
+    align: str
+    out: str
+    audio_format: str = "auto"
+    audio_bitrate: str = "96k"
+    split_chapters: str = "auto"
+    max_track_minutes: float = 45.0
+    granularity: str = "sentence"
+    narrator: str | None = None
+    external_audio_base: str | None = None
+    highlight_color: str | None = None
+    highlight_css: str | None = None
+    accessibility_metadata: bool = False
+    preset: str | None = None
+    upgrade_epub2: bool = True
+    work_dir: str | None = None
+    quiet: bool = False
+
+
+@dataclass(slots=True)
+class ProofOptions:
+    """Configuration for narration proofing via :func:`proof_book`."""
+
+    epub: str
+    audio: str
+    out_dir: str
+    model: str = cli.DEFAULT_MODEL
+    language: str | None = None
+    asr_backend: str = "auto"
+    batch_size: int = 1
+    device: str = "auto"
+    beam_size: int = 5
+    vad: bool = True
+    skip_doc: tuple[str, ...] | list[str] = ()
+    chapters: str | None = None
+    cache_dir: str | None = None
+    cache: bool = True
+    upgrade_epub2: bool = True
+    long_pause_seconds: float = 2.5
+    min_confidence: float = 0.75
+    daw: str = "reaper"
+    quiet: bool = False
+
+    def to_namespace(self) -> argparse.Namespace:
+        """Convert these options into the Namespace consumed by ``cli.run_proof``."""
+        return argparse.Namespace(
+            command="proof",
+            epub=self.epub,
+            audio=self.audio,
+            out_dir=self.out_dir,
+            model=self.model,
+            language=self.language,
+            asr_backend=self.asr_backend,
+            batch_size=self.batch_size,
+            device=self.device,
+            beam_size=self.beam_size,
+            vad=self.vad,
+            skip_doc=list(self.skip_doc),
+            chapters=self.chapters,
+            cache_dir=self.cache_dir,
+            cache=self.cache,
+            upgrade_epub2=self.upgrade_epub2,
+            long_pause_seconds=self.long_pause_seconds,
+            min_confidence=self.min_confidence,
+            daw=self.daw,
+            quiet=self.quiet,
+        )
+
+
+def _run_with_log(
+    fn: Callable[[], int],
+    log: LogCallback | None,
+    quiet: bool,
+) -> int:
+    if log is not None and log is not print and not quiet:
+        writer = _LogWriter(log, sys.stdout)
+        with contextlib.redirect_stdout(writer):
+            exit_code = int(fn())
+        writer.flush()
+        return exit_code
+    return int(fn())
+
+
 def build_book(options: BuildOptions, *, log: LogCallback | None = None) -> BuildResult:
     """Build a Read-Along EPUB in-process using ``cli.run_build`` and load its report JSON."""
     out_path = os.path.abspath(options.out)
     report_path = _resolve_report_path(out_path, options.report)
     args = options.to_namespace()
-
-    if log is not None and log is not print and not options.quiet:
-        writer = _LogWriter(log, sys.stdout)
-        with contextlib.redirect_stdout(writer):
-            exit_code = int(cli.run_build(args))
-        writer.flush()
-    else:
-        exit_code = int(cli.run_build(args))
-
+    exit_code = _run_with_log(lambda: cli.run_build(args), log, options.quiet)
     report = None if options.dry_run else _load_json_if_present(report_path)
     return BuildResult(
         exit_code=exit_code,
@@ -175,6 +256,107 @@ def build_book(options: BuildOptions, *, log: LogCallback | None = None) -> Buil
         report_path=report_path,
         report=report,
         ok=(exit_code == 0),
+    )
+
+
+def patch_book(options: PatchOptions, *, log: LogCallback | None = None) -> dict:
+    """Rebuild EPUB media overlays from an edited ``align.json`` without invoking ASR."""
+    from .patch import patch_epub
+
+    active_log: LogCallback = (lambda *_: None) if options.quiet else (log or print)
+    highlight_css = cli._read_highlight_css(options.highlight_css)
+    return patch_epub(
+        options.epub,
+        options.audio,
+        options.align,
+        options.out,
+        audio_format=options.audio_format,
+        audio_bitrate=options.audio_bitrate,
+        split_chapters=options.split_chapters,
+        max_track_minutes=options.max_track_minutes,
+        granularity=options.granularity,
+        narrator=options.narrator,
+        external_audio_base=options.external_audio_base,
+        highlight_color=options.highlight_color,
+        highlight_css=highlight_css,
+        accessibility_metadata=options.accessibility_metadata,
+        preset=options.preset,
+        upgrade_epub2=options.upgrade_epub2,
+        work_dir=options.work_dir,
+        log=active_log,
+    )
+
+
+def proof_book(options: ProofOptions, *, log: LogCallback | None = None) -> dict:
+    """Analyze narration discrepancies and export proofing artifacts via ``cli.run_proof``."""
+    out_dir = os.path.abspath(options.out_dir)
+    report_path = os.path.join(out_dir, "proof-report.json")
+    args = options.to_namespace()
+    exit_code = _run_with_log(lambda: cli.run_proof(args), log, options.quiet)
+    report = _load_json_if_present(report_path)
+    return {
+        "exit_code": exit_code,
+        "out_dir": out_dir,
+        "report_path": report_path,
+        "report": report,
+        "ok": (exit_code == 0),
+    }
+
+
+def batch_build(
+    *,
+    out_dir: str,
+    library_dir: str | None = None,
+    ebooks_dir: str | None = None,
+    audiobooks_dir: str | None = None,
+    manifest_path: str | None = None,
+    resume: bool = True,
+    fail_fast: bool = False,
+    summary_path: str | None = None,
+    build_fn: Callable[[object], object] | None = None,
+    log: LogCallback | None = None,
+    **build_kwargs,
+) -> dict:
+    """Discover ebook/audiobook pairs and build them in batch mode."""
+    from .batch import discover_pairs, run_batch
+
+    if build_fn is not None and build_kwargs:
+        raise InputError("build_kwargs cannot be combined with a custom build_fn")
+
+    jobs = discover_pairs(
+        ebooks_dir=ebooks_dir,
+        audiobooks_dir=audiobooks_dir,
+        library_dir=library_dir,
+        manifest_path=manifest_path,
+        out_dir=out_dir,
+    )
+    resolved_summary = (
+        summary_path
+        if summary_path is not None
+        else os.path.join(os.path.abspath(out_dir), "batch-summary.json")
+    )
+    if build_fn is None and build_kwargs:
+        def _run_job(job) -> BuildResult:
+            options = BuildOptions(
+                epub=job.epub,
+                audio=job.audio,
+                out=job.out,
+                report=job.report,
+                **build_kwargs,
+            )
+            return build_book(options, log=log)
+
+        active_build_fn: Callable[[object], object] | None = _run_job
+    else:
+        active_build_fn = build_fn
+
+    return run_batch(
+        jobs,
+        resume=resume,
+        fail_fast=fail_fast,
+        build_fn=active_build_fn,
+        summary_path=resolved_summary,
+        log=log,
     )
 
 

@@ -6,9 +6,52 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 from collections.abc import Callable
 
-SUPPORTED_AUDIO_FILTER = "Audiobooks (*.m4b *.mp3 *.opus *.m4a *.flac);;All files (*.*)"
+SUPPORTED_AUDIO_FILTER = (
+    "Audiobooks (*.m4b *.mp3 *.opus *.m4a *.flac *.wav *.ogg *.oga "
+    "*.aac *.mp4 *.aiff *.aif *.wma);;All files (*.*)"
+)
+
+WARNING_EXIT_CODES = {
+    3: "alignment drift exceeded the configured threshold",
+    5: "matched book-token fraction fell below the configured threshold",
+}
+
+
+def create_staging_dir() -> str:
+    """Create an isolated temp directory so Calibre's managed book folder stays clean."""
+    return tempfile.mkdtemp(prefix="readalign-calibre-")
+
+
+def is_inside_directory(path: str, root: str) -> bool:
+    """Return True when ``path`` resolves to ``root`` or a location inside it."""
+    try:
+        resolved_path = os.path.realpath(path)
+        resolved_root = os.path.realpath(root)
+        common = os.path.commonpath([resolved_path, resolved_root])
+        return os.path.normcase(common) == os.path.normcase(resolved_root)
+    except ValueError:
+        return False
+
+
+def classify_build_exit(code: int, out_path: str) -> tuple[str, str]:
+    """Classify a ``readalign build`` exit code as ``ok``, ``warning``, or ``error``."""
+    if not out_path or not os.path.isfile(out_path):
+        return (
+            "error",
+            f"readalign exited with code {code} and did not produce an EPUB.",
+        )
+    if code == 0:
+        return ("ok", "Read-Along EPUB built successfully.")
+    if code in WARNING_EXIT_CODES:
+        return (
+            "warning",
+            f"Read-Along EPUB was created with a warning (exit code {code}): "
+            f"{WARNING_EXIT_CODES[code]}.",
+        )
+    return ("error", f"readalign exited with code {code}.")
 
 
 def default_output_path(epub_path: str, out_dir: str | None = None) -> str:
@@ -41,6 +84,7 @@ def build_cli_command(
     *,
     model: str = "large-v3-turbo",
     language: str | None = None,
+    sidecars: bool = True,
     executable: str | list[str] = "readalign",
     extra_args: list[str] | None = None,
 ) -> list[str]:
@@ -60,6 +104,8 @@ def build_cli_command(
     ]
     if language:
         cmd.extend(["--language", language])
+    if not sidecars:
+        cmd.append("--no-sidecars")
     if extra_args:
         cmd.extend(extra_args)
     return cmd
@@ -91,7 +137,7 @@ def run_readalign_subprocess(
 
 
 try:
-    from calibre.gui2 import error_dialog, info_dialog
+    from calibre.gui2 import error_dialog, info_dialog, warning_dialog
     from calibre.gui2.actions import InterfaceAction
     from qt.core import QFileDialog, QMessageBox, QThread, pyqtSignal
 
@@ -177,18 +223,45 @@ if HAS_CALIBRE:  # pragma: no cover - requires Calibre Qt runtime
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             )
             add_to_library = reply == QMessageBox.StandardButton.Yes
-            out_path = default_output_path(epub_path)
+            staging_dir: str | None = None
+            if add_to_library:
+                staging_dir = create_staging_dir()
+                out_path = default_output_path(epub_path, out_dir=staging_dir)
+            else:
+                chosen_dir = QFileDialog.getExistingDirectory(
+                    self.gui,
+                    "Select output folder (outside your Calibre library)",
+                    os.path.expanduser("~"),
+                )
+                if not chosen_dir:
+                    return
+                library_root = (
+                    getattr(self.gui.current_db, "library_path", None)
+                    or os.path.dirname(epub_path)
+                )
+                if is_inside_directory(chosen_dir, library_root):
+                    error_dialog(
+                        self.gui,
+                        "ReadAlign",
+                        "Choose an output folder outside your Calibre library directory "
+                        "to avoid leaving untracked files in the library.",
+                        show=True,
+                    )
+                    return
+                out_path = default_output_path(epub_path, out_dir=chosen_dir)
+
             command = build_cli_command(
                 epub_path,
                 audio_path,
                 out_path,
+                sidecars=not add_to_library,
                 executable=find_readalign_executable(),
             )
 
             self._worker = _ReadAlignWorker(command, out_path, parent=self.gui)
             self._worker.finished_build.connect(
                 lambda code, log_text, path: self._on_finished(
-                    book_id, code, log_text, path, add_to_library
+                    book_id, code, log_text, path, add_to_library, staging_dir
                 )
             )
             self._worker.start()
@@ -200,30 +273,48 @@ if HAS_CALIBRE:  # pragma: no cover - requires Calibre Qt runtime
             log_text: str,
             out_path: str,
             add_to_library: bool,
+            staging_dir: str | None = None,
         ) -> None:
-            if code != 0 or not os.path.isfile(out_path):
-                error_dialog(
-                    self.gui,
-                    "ReadAlign failed",
-                    f"readalign exited with code {code}.",
-                    det_msg=log_text,
-                    show=True,
-                )
-                return
+            try:
+                status, message = classify_build_exit(code, out_path)
+                if status == "error":
+                    error_dialog(
+                        self.gui,
+                        "ReadAlign failed",
+                        message,
+                        det_msg=log_text,
+                        show=True,
+                    )
+                    return
 
-            if add_to_library:
-                db = self.gui.current_db.new_api
-                metadata = db.get_metadata(book_id)
-                metadata.title = f"{metadata.title} (Read-Along)"
-                new_id = db.create_book_entry(metadata)
-                db.add_format(new_id, "EPUB", out_path)
-                self.gui.library_view.model().books_added(1)
-                self.gui.library_view.model().refresh()
+                if add_to_library:
+                    db = self.gui.current_db.new_api
+                    metadata = db.get_metadata(book_id)
+                    metadata.title = f"{metadata.title} (Read-Along)"
+                    new_id = db.create_book_entry(metadata)
+                    db.add_format(new_id, "EPUB", out_path)
+                    self.gui.library_view.model().books_added(1)
+                    self.gui.library_view.model().refresh()
+                    summary = f"{message}\nAdded to your Calibre library as a new book entry."
+                else:
+                    summary = f"{message}\nSaved Read-Along EPUB to:\n{out_path}"
 
-            info_dialog(
-                self.gui,
-                "ReadAlign complete",
-                f"Saved Read-Along EPUB to:\n{out_path}",
-                det_msg=log_text,
-                show=True,
-            )
+                if status == "warning":
+                    warning_dialog(
+                        self.gui,
+                        "ReadAlign completed with warnings",
+                        summary,
+                        det_msg=log_text,
+                        show=True,
+                    )
+                else:
+                    info_dialog(
+                        self.gui,
+                        "ReadAlign complete",
+                        summary,
+                        det_msg=log_text,
+                        show=True,
+                    )
+            finally:
+                if staging_dir:
+                    shutil.rmtree(staging_dir, ignore_errors=True)

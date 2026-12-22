@@ -10,13 +10,15 @@ from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass
 
+from .audio import natural_key
 from .batch import (
     BatchJob,
+    _prefer_folder_epub,
     invoke_build,
     is_audio_file,
     make_book_id,
     pair_stem_files,
-    pick_audio_target,
+    resolve_folder_audio,
 )
 from .errors import InputError
 from .fs import ensure_directory, write_text
@@ -33,12 +35,19 @@ class _Candidate:
     latest_mtime: float
 
 
-def _load_state(path: str) -> dict:
+def _load_state(path: str, *, log: Callable[..., object] | None = None) -> dict:
     if not os.path.isfile(path):
         return {"version": STATE_VERSION, "processed": {}}
-    with open(path, encoding="utf-8") as handle:
-        data = json.load(handle)
+    try:
+        with open(path, encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (json.JSONDecodeError, UnicodeDecodeError, OSError) as exc:
+        if log is not None:
+            log(f"watch: warning: ignoring corrupt state file {path}: {exc}")
+        return {"version": STATE_VERSION, "processed": {}}
     if not isinstance(data, dict) or not isinstance(data.get("processed"), dict):
+        if log is not None:
+            log(f"watch: warning: resetting invalid state file {path}")
         return {"version": STATE_VERSION, "processed": {}}
     return data
 
@@ -53,9 +62,10 @@ def _files_for_target(epub: str, audio_target: str) -> list[str]:
     if os.path.isfile(audio_target):
         paths.append(audio_target)
     elif os.path.isdir(audio_target):
-        for root, _dirs, files in os.walk(audio_target):
+        for root, dirs, files in os.walk(audio_target):
+            dirs[:] = sorted(name for name in dirs if not name.startswith("."))
             for name in files:
-                if is_audio_file(name):
+                if not name.startswith(".") and is_audio_file(name):
                     paths.append(os.path.join(root, name))
     return sorted(paths)
 
@@ -72,7 +82,7 @@ def _fingerprint(base_dir: str, files: list[str]) -> tuple[str, float]:
 
 
 def _scan_candidates(in_dir: str, out_dir: str) -> list[_Candidate]:
-    entries = sorted(os.listdir(in_dir))
+    in_root = os.path.abspath(in_dir)
     flat_epubs: list[str] = []
     flat_audios: list[str] = []
     candidates: list[_Candidate] = []
@@ -99,25 +109,39 @@ def _scan_candidates(in_dir: str, out_dir: str) -> list[_Candidate]:
         )
         return _Candidate(job=job, files=files, fingerprint=fp, latest_mtime=latest_mtime)
 
-    for name in entries:
-        full = os.path.join(in_dir, name)
-        if os.path.isfile(full):
-            if name.lower().endswith(".epub"):
-                flat_epubs.append(full)
-            elif is_audio_file(name):
-                flat_audios.append(full)
-        elif os.path.isdir(full):
-            sub_epubs = sorted(
-                os.path.join(full, item)
-                for item in os.listdir(full)
-                if os.path.isfile(os.path.join(full, item)) and item.lower().endswith(".epub")
-            )
-            if not sub_epubs:
+    for root, dirs, files in os.walk(in_dir):
+        dirs[:] = sorted((name for name in dirs if not name.startswith(".")), key=natural_key)
+        visible_files = sorted(
+            (name for name in files if not name.startswith(".")),
+            key=natural_key,
+        )
+        if os.path.abspath(root) == in_root:
+            for name in visible_files:
+                full = os.path.join(root, name)
+                if name.lower().endswith(".epub"):
+                    flat_epubs.append(full)
+                elif is_audio_file(name):
+                    flat_audios.append(full)
+            continue
+
+        sub_epubs = [
+            os.path.join(root, name) for name in visible_files if name.lower().endswith(".epub")
+        ]
+        if not sub_epubs:
+            continue
+        direct_audio = [os.path.join(root, name) for name in visible_files if is_audio_file(name)]
+        if len(sub_epubs) >= 2 and direct_audio:
+            flat_pairs = pair_stem_files(sub_epubs, direct_audio)
+            if flat_pairs:
+                for stem, epub_path, audio_path in flat_pairs:
+                    candidates.append(build_candidate(stem, epub_path, audio_path))
                 continue
-            audio_target = pick_audio_target(full)
-            if audio_target is None:
-                continue
-            candidates.append(build_candidate(name, sub_epubs[0], audio_target))
+
+        audio_target = resolve_folder_audio(root, dirs, direct_audio)
+        if audio_target is None:
+            continue
+        chosen_epub = _prefer_folder_epub(sub_epubs, os.path.basename(root))
+        candidates.append(build_candidate(os.path.basename(root), chosen_epub, audio_target))
 
     for stem, epub, audio in pair_stem_files(flat_epubs, flat_audios):
         candidates.append(build_candidate(stem, epub, audio))
@@ -169,7 +193,11 @@ def run_watch(
         if state_path is not None
         else os.path.abspath(os.path.join(out_dir, DEFAULT_STATE_NAME))
     )
-    state = _load_state(resolved_state)
+    def emit(message: str) -> None:
+        if log is not None:
+            log(message)
+
+    state = _load_state(resolved_state, log=emit)
     processed_map: dict = state["processed"]
     seen: dict[str, tuple[str, float]] = {}
 
@@ -177,10 +205,6 @@ def run_watch(
     skipped: list[str] = []
     failed: list[dict] = []
     pending: list[str] = []
-
-    def emit(message: str) -> None:
-        if log is not None:
-            log(message)
 
     with suppress(KeyboardInterrupt):
         while True:
