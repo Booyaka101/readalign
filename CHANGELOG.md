@@ -2,11 +2,16 @@
 
 ## 1.7.0 - 2026-12-22
 
+- New: built-in pure-NumPy acoustic speech-onset snapping (`readalign.audio.compute_rms_envelope`
+  and `readalign.asr._snap_track_words_to_rms`), snapping track-local word boundaries to real
+  speech onsets and offsets, splitting internal silence gaps, and tightening dead leading/trailing
+  silence without requiring optional Torch forced-alignment downloads.
 - New: multilingual sentence splitting and text normalization (`readalign.sentences`,
   `readalign.textnorm`), with CJK terminators and closing quotes, Arabic and Devanagari danda
-  punctuation, common European abbreviations, CJK character/script tokenization, and optional
-  `readalign[multilingual]` (`num2words`) number expansion without forcing English expansion on
-  non-English books. Language plumbing now flows through `load_epub`, `align`, and `proof`.
+  punctuation, common European abbreviations, CJK character/script tokenization and word-level SMIL
+  spans, and optional `readalign[multilingual]` (`num2words`) number expansion without forcing
+  English expansion on non-English books. Language plumbing flows through `load_epub`, `align`,
+  and `proof`.
 - New: Apple Silicon MLX Whisper backend behind the optional `readalign[mlx]` extra
   (`--asr-backend {auto,faster-whisper,mlx}`) and batched `faster-whisper` inference
   (`--batch-size`), recorded in transcript cache keys and the JSON report (`asr_backend`,
@@ -25,15 +30,18 @@
   `readalign.fs.reserve_work_paths`.
 - New: Editorial Studio Proofing & Read-Along Workbench (`build --proof-report` and
   `readalign proof`) emitting `proof.html`, `proof-report.json`, `pickups.md`, `pickups.csv`, and
-  DAW markers for Reaper, Audition, and Pro Tools (`--daw`, `--long-pause-seconds`). Uses global
-  token-stream alignment, compound/hyphenation suppression, ASR confidence flagging, consistent
-  `source_offset` timing, warm paper/charcoal light/dark themes, Read-Along live view, sticky DAW
-  transport bar (clip/continuous modes), keyboard shortcuts, and client-side triage exports.
-- New: `readalign ui` (local loopback Studio Web Workbench with drag-and-drop EPUB + audiobook
-  uploads, live doctor badges, human presets, and Range-capable proof playback), `readalign doctor`
-  (`--json`) environment diagnostics for Python, `ffmpeg`/`ffprobe`, CUDA/MLX/CPU acceleration,
-  optional extras, and `epubcheck`, and `readalign view <proof.html>` standalone Range-capable
-  report server.
+  DAW markers for Reaper, Audition, and Pro Tools (`--daw`, `--long-pause-seconds`). Features
+  global token-stream alignment, compound/hyphenation suppression, ASR confidence flagging,
+  consistent `source_offset` timing, light/dark themes, live 60fps word-by-word Read-Along
+  highlighting with snappy 60ms word hold, sticky DAW transport bar (clip/continuous modes),
+  keyboard shortcuts, and client-side triage exports.
+- New: `readalign ui` flush split-pane Studio Workbench (local loopback server with drag-and-drop
+  EPUB + audiobook uploads, live doctor diagnostics, human presets, sync precision selector for
+  built-in acoustic onset snap / `qwen3` / `mms`, coverage and skip metrics, embedded 60fps
+  word-by-word Read-Along preview, and HTTP 206 Range-capable streaming playback),
+  `readalign doctor` (`--json`) environment diagnostics for Python, `ffmpeg`/`ffprobe`,
+  CUDA/MLX/CPU acceleration, optional extras, and `epubcheck`, and `readalign view <proof.html>`
+  standalone Range-capable report server.
 - New: ergonomic CLI shorthand and smart defaults: `build` and `proof` accept positional EPUB and
   audio arguments in either order while keeping `--epub`/`--audio`/`--out`/`--out-dir` fully
   supported; `--out` defaults to `<epub-stem>-readalong.epub` (`build`) or
@@ -46,25 +54,28 @@
   transparent count in `pickups.md` (opt back in with `proof --include-low-confidence` or
   `ProofOptions.include_low_confidence=True`, or toggle in `proof.html` where `Hide low-ASR noise`
   is checked by default when low-ASR items exist).
-- New: public Python API (`BuildOptions`, `BuildResult`, `PatchOptions`, `ProofOptions`,
+- New: expanded public Python API (`BuildOptions`, `BuildResult`, `PatchOptions`, `ProofOptions`,
   `build_book`, `check_book`, `patch_book`, `proof_book`, `batch_build`, `diagnose_environment`,
-  `format_doctor_report`),
-  `readalign batch` (library, paired folders, CSV/JSON manifests, `--resume`), `readalign watch`,
-  `Dockerfile` / `docker-compose.yml` (with optional `INSTALL_CUDA=1` build arg), and an optional
-  Calibre plugin under `contrib/calibre-plugin/` (never writes outputs inside Calibre's library).
-- Fixed: `batch --library` now pairs flat directories containing multiple books by stem via shared
+  `format_doctor_report`), `readalign batch` (library, paired folders, CSV/JSON manifests,
+  `--resume`), `readalign watch`, `Dockerfile` / `docker-compose.yml` (with optional
+  `INSTALL_CUDA=1` build arg), and an optional Calibre plugin under `contrib/calibre-plugin/`
+  (never writes outputs inside Calibre's library).
+- Fixed: Windows CUDA cuDNN DLL conflict between `ctranslate2` and `torch` when running `MMS_FA`
+  or `qwen3` forced-alignment refinement after ASR (`_safe_torch_inference_context` disables
+  cuDNN during torch CUDA inference when `ctranslate2` is already loaded).
+- Fixed: `batch --library` pairs flat directories containing multiple books by stem via shared
   `pair_stem_files` instead of merging all audio files into the first book, and `batch --summary`
   defaults to `<--out>/batch-summary.json` (including 0-job runs).
 - Fixed: local `proof.html` audio players point to real source audio via relative POSIX paths
   (with `file:` fallback across drives), apply `source_offset` for split-track seeking, preload
   metadata (`preload="metadata"`), and defer `currentTime` seeks until `loadedmetadata` fires (with
   rapid-click cancellation) while blocking untrusted URI schemes.
-- Fixed: `patch_epub` now reserves explicit `--work-dir` paths via `fs.reserve_work_paths` to
-  prevent overwriting input audio, ebooks, or `align.json`.
-- Fixed: `batch` and `watch` reject explicit `--proof-report PATH` values to avoid overwriting one
-  shared HTML file across multiple books (bare `--proof-report` writes per-book reports).
-- Fixed: unmatched `--skip-doc` patterns and alignment warnings (such as out-of-order chapter
-  maps) now surface in `readalign-report.json` and `proof-report.json` warnings.
+- Fixed: `patch_epub` reserves explicit `--work-dir` paths via `fs.reserve_work_paths` to
+  prevent overwriting input audio, ebooks, or `align.json`; `batch` and `watch` reject explicit
+  `--proof-report PATH` values to avoid overwriting one shared HTML file across multiple books
+  (bare `--proof-report` writes per-book reports).
+- Fixed: unmatched `--skip-doc` patterns, skipped documents in `proof-report.json` extras, and
+  alignment warnings (such as out-of-order chapter maps) surface in reports.
 
 ## 1.6.0 - 2026-12-20
 
