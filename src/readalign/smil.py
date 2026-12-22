@@ -17,7 +17,7 @@ import math
 import posixpath
 import re
 from dataclasses import replace
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 from lxml import etree
 
@@ -48,6 +48,12 @@ def is_remote_url(href: str) -> bool:
     """Return True when ``href`` is an absolute HTTP(S) remote resource URL."""
     lowered = href.strip().lower()
     return lowered.startswith("http://") or lowered.startswith("https://")
+
+
+def resolve_zip_href(base_path: str, href: str) -> str:
+    """Resolve an archive-relative href against ``base_path``, dropping any fragment."""
+    target = unquote(href.split("#", 1)[0])
+    return posixpath.normpath(posixpath.join(posixpath.dirname(base_path), target))
 
 
 def relative_href(from_path: str, to_path: str) -> str:

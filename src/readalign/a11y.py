@@ -17,7 +17,7 @@ from lxml import etree
 
 from .epub import CONTAINER_NS, DC_NS, OPF_NS, local_name
 from .errors import InputError
-from .smil import SMIL_NS, is_remote_url
+from .smil import SMIL_NS, is_remote_url, resolve_zip_href
 
 #: Supported packaging presets for ``build_output(..., preset=...)``.
 PRESETS = ("apple-books",)
@@ -151,11 +151,6 @@ def _xml_parse(data: bytes) -> etree._Element:
     return etree.fromstring(data, parser)
 
 
-def _resolve_zip_href(base_path: str, href: str) -> str:
-    clean = unquote(href.split("#", 1)[0])
-    return posixpath.normpath(posixpath.join(posixpath.dirname(base_path), clean))
-
-
 def _read_epub_package(
     archive: zipfile.ZipFile, epub_path: str
 ) -> tuple[str, etree._Element, set[str]]:
@@ -216,7 +211,7 @@ def _has_active_class_css(
         href = item.get("href") or ""
         if is_remote_url(href):
             continue
-        css_path = _resolve_zip_href(opf_path, href)
+        css_path = resolve_zip_href(opf_path, href)
         if css_path not in names:
             continue
         css_text = archive.read(css_path).decode("utf-8", errors="replace")
@@ -340,7 +335,7 @@ def _check_fxl_viewports(
         item = items.get(idref)
         if item is None or item.get("media-type") != "application/xhtml+xml":
             continue
-        doc_path = _resolve_zip_href(opf_path, item.get("href", ""))
+        doc_path = resolve_zip_href(opf_path, item.get("href", ""))
         if doc_path not in names:
             continue
         try:
@@ -390,7 +385,7 @@ def _check_smil_links(
             smil_ok = False
             errors.append(f"'{idref}' references missing or non-SMIL overlay '{overlay_id}'")
             continue
-        smil_path = _resolve_zip_href(opf_path, overlay.get("href", ""))
+        smil_path = resolve_zip_href(opf_path, overlay.get("href", ""))
         if smil_path not in names:
             smil_ok = False
             errors.append(f"overlay '{overlay_id}' missing from archive: {smil_path}")
@@ -410,7 +405,7 @@ def _check_smil_links(
                 smil_ok = False
                 errors.append(f"{smil_path}: par is missing text or audio src")
                 continue
-            doc_path = _resolve_zip_href(smil_path, text_src)
+            doc_path = resolve_zip_href(smil_path, text_src)
             if doc_path not in names:
                 smil_ok = False
                 errors.append(f"{smil_path}: missing text target {doc_path}")
@@ -425,7 +420,7 @@ def _check_smil_links(
                     smil_ok = False
                     errors.append(f"{smil_path}: unmanifested remote audio target {audio_src}")
             else:
-                audio_path = _resolve_zip_href(smil_path, audio_src)
+                audio_path = resolve_zip_href(smil_path, audio_src)
                 if audio_path not in names or not manifested.get(audio_path, "").startswith(
                     "audio/"
                 ):
@@ -459,7 +454,7 @@ def check_apple_books(epub_path: str) -> dict:
             (
                 item.get("href", "")
                 if is_remote_url(item.get("href", ""))
-                else _resolve_zip_href(opf_path, item.get("href", ""))
+                else resolve_zip_href(opf_path, item.get("href", ""))
             ): item.get("media-type", "")
             for item in items.values()
         }

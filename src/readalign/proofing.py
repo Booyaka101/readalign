@@ -18,7 +18,7 @@ from collections import Counter
 from itertools import pairwise
 from urllib.parse import urlparse
 
-from .align import CONFIDENT, AlignmentResult, TimedSentence
+from .align import CONFIDENT, AlignmentResult, TimedSentence, _track_for
 from .asr import Word
 from .audio import AudioTrack
 from .clock import format_clock
@@ -79,14 +79,6 @@ def _excerpt(text: str, limit: int = 80) -> str:
     if len(compact) <= limit:
         return compact
     return compact[: limit - 3].rstrip() + "..."
-
-
-def _track_for_time(tracks: list[AudioTrack], moment: float) -> AudioTrack:
-    ordered = sorted(tracks, key=lambda item: (item.offset, item.index))
-    for track in ordered:
-        if moment < track.end:
-            return track
-    return ordered[-1]
 
 
 def _word_diff_html(book_text: str, spoken_text: str) -> str:
@@ -334,7 +326,7 @@ def analyze_narration(
 
     issues: list[dict] = []
     for idx, entry in enumerate(timed_sorted):
-        track = track_by_index.get(entry.track_index) or _track_for_time(
+        track = track_by_index.get(entry.track_index) or _track_for(
             ordered_tracks, entry.start
         )
         issues.extend(
@@ -348,7 +340,7 @@ def analyze_narration(
             continue
         entry = timed_sorted[idx]
         first_w, last_w = extras[0], extras[-1]
-        track = _track_for_time(ordered_tracks, first_w.start)
+        track = _track_for(ordered_tracks, first_w.start)
         spoken_piece = " ".join(word.text for word in extras)
         issues.append(
             _make_issue(
@@ -368,7 +360,7 @@ def analyze_narration(
         gap = next_w.start - prev_w.end
         if gap >= long_pause_seconds:
             owner = timed_sorted[prev_idx]
-            track = _track_for_time(ordered_tracks, prev_w.end)
+            track = _track_for(ordered_tracks, prev_w.end)
             issues.append(
                 _make_issue(
                     kind="long_pause",
@@ -589,7 +581,7 @@ def _collect_report_issues(
             flags.append("low_confidence")
         if not flags:
             continue
-        track = track_by_index.get(entry.track_index) or _track_for_time(
+        track = track_by_index.get(entry.track_index) or _track_for(
             ordered_tracks, entry.start
         )
         spoken = " ".join(
@@ -616,7 +608,7 @@ def _collect_report_issues(
         audio_range = region.get("audio_seconds") or [0.0, 0.0]
         start = float(audio_range[0]) if audio_range else 0.0
         end = float(audio_range[1]) if len(audio_range) > 1 else start
-        track = _track_for_time(ordered_tracks, start)
+        track = _track_for(ordered_tracks, start)
         spoken = " ".join(word.text for word in _words_in_span(sorted_words, starts, start, end))
         item = _make_issue(
             kind="unaligned",

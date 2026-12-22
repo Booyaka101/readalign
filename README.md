@@ -413,8 +413,9 @@ retail reading systems may block remote audio.
   transitions in the same audio file. These are warnings, not failures, because third-party
   books may intentionally omit or replay audio. It counts unique text targets as `sentences`
   and reports `clips` separately; one text target can have several file-local playback clips.
-- Sentence splitting is tuned for English-style punctuation. Other languages align fine but may
-  produce longer or shorter units than a native reader would choose.
+- Sentence splitting supports English, European abbreviations (Spanish, French, German, Italian,
+  and Portuguese), and CJK, Arabic, and Devanagari punctuation. Other scripts with distinct
+  boundary conventions (such as Thai) still align, though units may differ from native breaks.
 
 ## Reader support
 

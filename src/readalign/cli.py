@@ -10,7 +10,6 @@ import argparse
 import json
 import math
 import os
-import posixpath
 import shutil
 import sys
 import tempfile
@@ -192,7 +191,8 @@ def build_parser() -> argparse.ArgumentParser:
                        help="directory containing paired files or per-book subfolders")
     batch.add_argument("--ebooks", default=None, help="directory of EPUB files")
     batch.add_argument("--audiobooks", default=None, help="directory of audiobook files/folders")
-    batch.add_argument("--manifest", default=None, help="JSON manifest describing batch jobs")
+    batch.add_argument("--manifest", default=None,
+                       help="CSV or JSON manifest describing batch jobs")
     batch.add_argument("--out", required=True, help="output directory for built EPUBs")
     resume_group = batch.add_mutually_exclusive_group()
     resume_group.add_argument("--resume", dest="resume", action="store_true", default=True,
@@ -679,11 +679,6 @@ def run_build(args) -> int:
     return 0
 
 
-def _resolve(base: str, href: str) -> str:
-    target = unquote(href.split("#", 1)[0])
-    return posixpath.normpath(posixpath.join(posixpath.dirname(base), target))
-
-
 def _open_package(archive, path: str):
     """Return the package document path and its parsed root, or raise a plain InputError."""
     from lxml import etree
@@ -795,7 +790,7 @@ def _check_epub(path: str, *, probe_audio: bool) -> dict:
 
     from .clock import parse_clock
     from .epub import OPF_NS
-    from .smil import SMIL_NS, is_remote_url
+    from .smil import SMIL_NS, is_remote_url, resolve_zip_href
 
     errors: list[str] = []
     warnings: list[str] = []
@@ -819,7 +814,7 @@ def _check_epub(path: str, *, probe_audio: bool) -> dict:
         manifested: dict[str, str] = {}
         for item in items.values():
             href = item.get("href", "")
-            key = href if is_remote_url(href) else _resolve(opf_path, href)
+            key = href if is_remote_url(href) else resolve_zip_href(opf_path, href)
             manifested[key] = item.get("media-type", "")
         spine = [ref.get("idref") for ref in opf.iter(f"{{{OPF_NS}}}itemref") if ref.get("idref")]
         for idref in spine:
@@ -855,7 +850,7 @@ def _check_epub(path: str, *, probe_audio: bool) -> dict:
                     f"overlay '{overlay_id}' is declared as {overlay.get('media-type')}, not "
                     "application/smil+xml"
                 )
-            smil_path = _resolve(opf_path, overlay.get("href", ""))
+            smil_path = resolve_zip_href(opf_path, overlay.get("href", ""))
             if smil_path not in names:
                 errors.append(f"overlay '{overlay_id}' is missing from the archive: {smil_path}")
                 continue
@@ -873,7 +868,7 @@ def _check_epub(path: str, *, probe_audio: bool) -> dict:
             overlay_uses_remote = False
             if smil.tag != f"{{{SMIL_NS}}}smil" or not overlay_pars:
                 errors.append(f"{smil_path}: overlay has no SMIL par elements")
-            expected_document = _resolve(opf_path, item.get("href", ""))
+            expected_document = resolve_zip_href(opf_path, item.get("href", ""))
             for par in overlay_pars:
                 pars += 1
                 text = par.find(f"{{{SMIL_NS}}}text")
@@ -882,7 +877,7 @@ def _check_epub(path: str, *, probe_audio: bool) -> dict:
                     errors.append(f"{smil_path}: a par has no text src")
                     continue
                 src = text.get("src")
-                doc_path = _resolve(smil_path, src)
+                doc_path = resolve_zip_href(smil_path, src)
                 fragment = unquote(src.split("#", 1)[1]) if "#" in src else ""
                 text_targets.add((doc_path, fragment))
                 if doc_path != expected_document:
@@ -900,7 +895,9 @@ def _check_epub(path: str, *, probe_audio: bool) -> dict:
                     continue
                 raw_audio_src = audio.get("src")
                 remote_audio = is_remote_url(raw_audio_src)
-                audio_path = raw_audio_src if remote_audio else _resolve(smil_path, raw_audio_src)
+                audio_path = (
+                    raw_audio_src if remote_audio else resolve_zip_href(smil_path, raw_audio_src)
+                )
                 if not manifested.get(audio_path, "").startswith("audio/"):
                     errors.append(f"{smil_path}: audio target is not a manifested audio file")
                 if remote_audio:
