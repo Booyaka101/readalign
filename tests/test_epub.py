@@ -213,3 +213,135 @@ def test_a_run_that_is_one_element_is_not_wrapped(tmp_path):
         if local_name(element.tag) == "blockquote"
     )
     assert [local_name(child.tag) for child in quote] == ["p", "cite"]
+
+
+def _build_fxl_epub(path: str, body: str, *, layout: str = "pre-paginated") -> str:
+    import zipfile
+
+    container = """<?xml version="1.0" encoding="UTF-8"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles>
+    <rootfile full-path="EPUB/package.opf" media-type="application/oebps-package+xml"/>
+  </rootfiles>
+</container>
+"""
+    opf = f"""<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid"
+         prefix="rendition: http://www.idpf.org/vocab/rendition/#">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:identifier id="uid">urn:uuid:fxl-test</dc:identifier>
+    <dc:title>FXL Test</dc:title>
+    <dc:language>en</dc:language>
+    <meta property="rendition:layout">{layout}</meta>
+  </metadata>
+  <manifest>
+    <item id="p1" href="page1.xhtml" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine><itemref idref="p1"/></spine>
+</package>
+"""
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as archive:
+        info = zipfile.ZipInfo("mimetype")
+        info.compress_type = zipfile.ZIP_STORED
+        archive.writestr(info, b"application/epub+zip")
+        archive.writestr("META-INF/container.xml", container)
+        archive.writestr("EPUB/package.opf", opf)
+        archive.writestr("EPUB/page1.xhtml", DOC.format(title="Page 1", body=body).encode("utf-8"))
+    return path
+
+
+def test_skip_docs_excludes_from_docs_but_keeps_package_intact(tmp_path):
+    path = build_epub(
+        str(tmp_path / "skip.epub"),
+        chapters=[
+            ("Cover", "<p>Front cover text.</p>"),
+            ("Chapter One", "<p>The real story begins here.</p>"),
+            ("Notes", "<p>Back matter index entry.</p>"),
+        ],
+    )
+    package = load_epub(path, skip_docs=["CHAPTER1.xhtml"])
+    assert package.skipped_docs == ["chapter1.xhtml"]
+    assert [doc.href for doc in package.docs] == ["chapter2.xhtml", "chapter3.xhtml"]
+    assert "EPUB/chapter1.xhtml" in package.files
+    assert "c1" in package.spine_ids
+
+    glob_pkg = load_epub(path, skip_docs=["*chapter3*", "EPUB/chapter1.xhtml"])
+    assert glob_pkg.skipped_docs == ["chapter1.xhtml", "chapter3.xhtml"]
+    assert [doc.href for doc in glob_pkg.docs] == ["chapter2.xhtml"]
+    assert glob_pkg.docs[0].sentences[0].fragment_id == "ra-1-1"
+
+
+def test_skip_docs_all_skipped_raises_clean_error(sample_epub):
+    with pytest.raises(InputError, match="skip_docs"):
+        load_epub(sample_epub, skip_docs=["chapter*.xhtml"])
+
+
+def test_is_fixed_layout_detection(tmp_path, sample_epub):
+    from readalign.epub import is_fixed_layout
+
+    reflow = load_epub(sample_epub)
+    assert not reflow.fixed_layout
+    assert not is_fixed_layout(reflow.opf_tree)
+
+    fxl_path = _build_fxl_epub(
+        str(tmp_path / "fxl.epub"),
+        '<p id="p1">Fixed layout page.</p>',
+        layout="pre-paginated",
+    )
+    fxl = load_epub(fxl_path)
+    assert fxl.fixed_layout
+    assert is_fixed_layout(fxl.opf_tree)
+
+    explicit_reflow = _build_fxl_epub(
+        str(tmp_path / "reflow.epub"),
+        '<p id="p1">Reflowable page.</p>',
+        layout="reflowable",
+    )
+    assert not load_epub(explicit_reflow).fixed_layout
+
+
+def test_fxl_positioned_spans_keep_word_spacing_and_ids(tmp_path):
+    body = (
+        '<p id="line-group">'
+        '<span style="position:absolute;left:10px;top:20px">Hello</span>'
+        '<span style="position:absolute;left:50px;top:20px">world</span>'
+        '<span style="position:absolute;left:90px;top:20px">today.</span>'
+        "</p>"
+        "<div>"
+        '<span id="keep-s1" style="position:absolute;top:40px">'
+        '<span style="position:absolute;left:10px">First</span>'
+        '<span style="position:absolute;left:40px">sentence.</span>'
+        "</span>"
+        '<span id="keep-s2" style="position:absolute;top:60px">Second sentence.</span>'
+        "</div>"
+    )
+    path = _build_fxl_epub(str(tmp_path / "fxl_spans.epub"), body)
+    package = load_epub(path)
+    sentences = sentences_of(package)
+    assert [(s.fragment_id, s.text) for s in sentences] == [
+        ("line-group", "Hello world today."),
+        ("keep-s1", "First sentence."),
+        ("keep-s2", "Second sentence."),
+    ]
+    assert sentences[0].words == ["Hello", "world", "today."]
+    ids = element_ids(package.docs[0].tree)
+    assert {"line-group", "keep-s1", "keep-s2"}.issubset(ids)
+
+
+def test_reflowable_adjacent_inline_spans_stay_joined(tmp_path):
+    body = '<p><span>un</span><span>believable</span> story.</p>'
+    path = build_epub(str(tmp_path / "inline.epub"), chapters=[("One", body)])
+    sentences = sentences_of(load_epub(path))
+    assert sentences[0].text == "unbelievable story."
+
+
+def test_non_fxl_explicitly_positioned_spans_still_separate(tmp_path):
+    body = (
+        '<p id="p1">'
+        '<span style="position:absolute;left:0">Alpha</span>'
+        '<span style="position:absolute;left:40px">beta.</span>'
+        "</p>"
+    )
+    path = build_epub(str(tmp_path / "pos.epub"), chapters=[("One", body)])
+    sentences = sentences_of(load_epub(path))
+    assert [(s.fragment_id, s.text) for s in sentences] == [("p1", "Alpha beta.")]
