@@ -89,6 +89,17 @@ class _InvalidRangeError(Exception):
     """Raised when an HTTP Range header cannot be satisfied for the target file."""
 
 
+def _format_size(num_bytes: int) -> str:
+    if num_bytes < 1024:
+        unit = "byte" if num_bytes == 1 else "bytes"
+        return f"{num_bytes} {unit}"
+    if num_bytes < 1024 * 1024:
+        return f"{num_bytes / 1024:.1f} KB"
+    if num_bytes < 1024 * 1024 * 1024:
+        return f"{num_bytes / (1024 * 1024):.1f} MB"
+    return f"{num_bytes / (1024 * 1024 * 1024):.2f} GB"
+
+
 def _validate_loopback_host(host: str) -> str:
     cleaned = (host or DEFAULT_HOST).strip()
     if cleaned not in _LOOPBACK_HOSTS:
@@ -1359,9 +1370,9 @@ class _StudioHandler(RangeFileMixin, BaseHTTPRequestHandler):
             )
             return
         if content_length > self.server.state.max_upload_bytes:
-            limit_mb = self.server.state.max_upload_bytes / (1024 * 1024)
+            limit_text = _format_size(self.server.state.max_upload_bytes)
             self.send_json(
-                {"error": f"Upload exceeds maximum allowed size ({limit_mb:.1f} MB)."},
+                {"error": f"Upload exceeds maximum allowed size ({limit_text})."},
                 status=HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
             )
             return

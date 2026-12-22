@@ -468,7 +468,10 @@ class TestLiveStudioServer:
             headers={**tok, "Content-Length": str(len(big))},
         )
         assert status == 413
-        assert "exceeds" in json.loads(body.decode("utf-8"))["error"].lower()
+        err_msg = json.loads(body.decode("utf-8"))["error"]
+        assert "exceeds" in err_msg.lower()
+        assert "1.0 KB" in err_msg
+        assert "0.0 MB" not in err_msg
 
         # DRM file rejected
         status, _, body = _http_request(

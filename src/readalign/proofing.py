@@ -1183,6 +1183,10 @@ html[data-theme="dark"] {
   --pause-ink: #cfd6df;
 }
 * { box-sizing: border-box; }
+html {
+  scroll-padding-top: 112px;
+  scroll-padding-bottom: 84px;
+}
 html, body { margin: 0; padding: 0; }
 body {
   font: 13.5px/1.5 var(--font-ui);
@@ -1439,6 +1443,7 @@ button, input, select { font: inherit; color: inherit; }
   padding: 11px 14px;
   border-bottom: 1px solid var(--border);
   border-left: 3px solid var(--border-strong);
+  scroll-margin-top: 112px;
   transition: opacity 0.12s ease;
 }
 .issue:last-child { border-bottom: 0; }
@@ -1645,6 +1650,7 @@ button, input, select { font: inherit; color: inherit; }
   font-size: 0.8rem;
   font-weight: 600;
   color: var(--ink-2);
+  scroll-margin-top: 112px;
 }
 .ra-group-head:first-child { border-top: 0; }
 .ra-group-meta {
@@ -1661,6 +1667,7 @@ button, input, select { font: inherit; color: inherit; }
   padding: 9px 14px;
   border-bottom: 1px solid var(--border);
   cursor: pointer;
+  scroll-margin-top: 112px;
 }
 .ra-row:last-child { border-bottom: 0; }
 .ra-row:hover { background: var(--surface-subtle); }
@@ -2675,7 +2682,8 @@ _JS = """
         raByTrack[tid].push({
           start: Number(s.seek_time || 0),
           end: Number(s.seek_time || 0) + Math.max(0.05, Number(s.duration || 0)),
-          row: row
+          row: row,
+          label: (s.document || "") + (s.id ? "#" + s.id : "")
         });
       });
     });
@@ -2701,14 +2709,26 @@ _JS = """
         hi = mid - 1;
       }
     }
-    var nextRow = found >= 0 && currentTime <= list[found].end + 0.25 ? list[found].row : null;
+    var entry = found >= 0 && currentTime <= list[found].end + 0.25 ? list[found] : null;
+    var nextRow = entry ? entry.row : null;
     if (nextRow === activeRaRow) { return; }
     if (activeRaRow) { activeRaRow.classList.remove("active-sentence"); }
     activeRaRow = nextRow;
     if (activeRaRow) {
       activeRaRow.classList.add("active-sentence");
+      if (tpLabel && (activeTab === "readalong" || clipStart === null) && entry.label) {
+        tpLabel.textContent = entry.label;
+      }
       if (activeTab === "readalong" && raAutoscroll && raAutoscroll.checked) {
-        try { activeRaRow.scrollIntoView({ block: "center", behavior: "smooth" }); } catch (e) {}
+        var headerEl = document.querySelector(".studio-header");
+        var transportEl = document.querySelector(".transport-bar");
+        var headerBottom = headerEl ? headerEl.getBoundingClientRect().bottom : 0;
+        var transportTop = transportEl
+          ? transportEl.getBoundingClientRect().top : window.innerHeight;
+        var rowRect = activeRaRow.getBoundingClientRect();
+        if (rowRect.top < headerBottom + 12 || rowRect.bottom > transportTop - 12) {
+          try { activeRaRow.scrollIntoView({ block: "nearest", behavior: "smooth" }); } catch (e) {}
+        }
       }
     }
   }
