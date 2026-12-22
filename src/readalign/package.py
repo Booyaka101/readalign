@@ -48,30 +48,76 @@ OVERLAY_DIR = "media-overlays"
 ACTIVE_CLASS = "-epub-media-overlay-active"
 PLAYBACK_ACTIVE_CLASS = "-epub-media-overlay-playback-active"
 
-def _render_highlight_css(light_bg: str) -> str:
+DEFAULT_LIGHT_HIGHLIGHT = "rgba(255, 224, 96, 0.45)"
+DEFAULT_DARK_HIGHLIGHT = "rgba(96, 165, 250, 0.32)"
+
+
+def _render_highlight_css(light_bg: str, dark_bg: str | None = None) -> str:
+    resolved_dark = light_bg if dark_bg is None else dark_bg
     return (
         f".{ACTIVE_CLASS} {{\n"
         f"\tbackground-color: {light_bg};\n"
-        f"\tcolor: #111111;\n"
+        f"\tcolor: inherit;\n"
         f"}}\n"
         f"@media (prefers-color-scheme: dark) {{\n"
         f"\t.{ACTIVE_CLASS} {{\n"
-        f"\t\tbackground-color: #2b4c7e;\n"
-        f"\t\tcolor: #f5f5f5;\n"
+        f"\t\tbackground-color: {resolved_dark};\n"
+        f"\t\tcolor: inherit;\n"
         f"\t}}\n"
         f"}}\n"
     )
 
 
-#: Default highlight stylesheet with WCAG AA+ light and dark mode contrast.
-ACTIVE_CLASS_CSS = _render_highlight_css("rgba(255, 224, 96, 0.55)")
+#: Default highlight stylesheet using semi-transparent fills that inherit reader text color.
+ACTIVE_CLASS_CSS = _render_highlight_css(DEFAULT_LIGHT_HIGHLIGHT, DEFAULT_DARK_HIGHLIGHT)
 
 _SAFE_COLOR_RE = re.compile(
     r"^(?:#(?:[0-9a-fA-F]{3,4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})"
     r"|[a-zA-Z]{3,32}"
     r"|(?:rgb|rgba|hsl|hsla|oklch|oklab)\([0-9.,%\s/\-+]{1,80}\))$"
 )
-_UNSAFE_CSS_RE = re.compile(r"</style|<script|\x00", re.IGNORECASE)
+_UNSAFE_CSS_RE = re.compile(
+    r"</style|<script|\x00|@import\b|(?<![A-Za-z0-9-])url\s*\(|(?<![A-Za-z0-9-])expression\s*\(",
+    re.IGNORECASE,
+)
+
+
+def _has_balanced_braces(css: str) -> bool:
+    """Return True when CSS braces, comments, and quoted strings are balanced."""
+    depth = 0
+    quote: str | None = None
+    in_comment = False
+    index = 0
+    length = len(css)
+    while index < length:
+        ch = css[index]
+        nxt = css[index + 1] if index + 1 < length else ""
+        if in_comment:
+            if ch == "*" and nxt == "/":
+                in_comment = False
+                index += 2
+                continue
+        elif quote is not None:
+            if ch == "\\":
+                index += 2
+                continue
+            if ch == quote:
+                quote = None
+        else:
+            if ch == "/" and nxt == "*":
+                in_comment = True
+                index += 2
+                continue
+            if ch in ("'", '"'):
+                quote = ch
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth < 0:
+                    return False
+        index += 1
+    return depth == 0 and not in_comment and quote is None
 
 
 def _validate_css_color(color: str) -> str:
@@ -81,16 +127,28 @@ def _validate_css_color(color: str) -> str:
     return cleaned
 
 
-def build_highlight_css(color: str | None = None, custom_css: str | None = None) -> str:
+def build_highlight_css(
+    color: str | None = None,
+    custom_css: str | None = None,
+    *,
+    dark_color: str | None = None,
+) -> str:
     """Build the injected media-overlay stylesheet with safe color and CSS validation."""
-    base = _render_highlight_css(_validate_css_color(color)) if color is not None else (
-        ACTIVE_CLASS_CSS
-    )
+    if color is not None:
+        safe_light = _validate_css_color(color)
+        safe_dark = _validate_css_color(dark_color) if dark_color is not None else safe_light
+        base = _render_highlight_css(safe_light, safe_dark)
+    else:
+        base = ACTIVE_CLASS_CSS
 
     if custom_css is None:
         return base
     if _UNSAFE_CSS_RE.search(custom_css):
-        raise InputError("custom highlight CSS contains forbidden markup or null bytes")
+        raise InputError(
+            "custom highlight CSS contains forbidden markup, directives, or null bytes"
+        )
+    if not _has_balanced_braces(custom_css):
+        raise InputError("custom highlight CSS has unbalanced braces, strings, or comments")
     stripped = custom_css.strip()
     if not stripped:
         return base
@@ -352,14 +410,20 @@ def build_output(
             )
 
     effective_color = highlight_color
+    effective_dark_color: str | None = None
     if preset is not None:
         preset_info = apply_preset_metadata(package, metadata, preset, narrator=narrator)
         if highlight_color is None and highlight_css is None:
             effective_color = preset_info.get("highlight_color")
+            effective_dark_color = preset_info.get("dark_highlight_color")
     elif accessibility_metadata:
         apply_accessibility_metadata(metadata, narrator=narrator)
 
-    css_text = build_highlight_css(color=effective_color, custom_css=highlight_css)
+    css_text = build_highlight_css(
+        color=effective_color,
+        custom_css=highlight_css,
+        dark_color=effective_dark_color,
+    )
     css_href = _free_resource_href(package, files, posixpath.join("css", "readalign.css"))
     css_path = package.resolve(css_href)
     files[css_path] = css_text.encode("utf-8")

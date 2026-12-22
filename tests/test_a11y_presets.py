@@ -9,6 +9,7 @@ from lxml import etree
 
 from conftest import build_epub, make_tracks, speak
 from readalign.a11y import (
+    APPLE_BOOKS_DARK_HIGHLIGHT_COLOR,
     APPLE_BOOKS_HIGHLIGHT_COLOR,
     PRESETS,
     apply_accessibility_metadata,
@@ -158,6 +159,9 @@ def test_apple_books_preset_adds_a11y_prefix_and_highlight_css(tmp_path):
     opf = etree.fromstring(opf_xml)
     assert "rendition: http://www.idpf.org/vocab/rendition/#" in (opf.get("prefix") or "")
     assert APPLE_BOOKS_HIGHLIGHT_COLOR in css_text
+    assert APPLE_BOOKS_DARK_HIGHLIGHT_COLOR in css_text
+    assert "color: inherit;" in css_text
+    assert "#111111" not in css_text
     assert "@media (prefers-color-scheme: dark)" in css_text
     audio_items = [
         item for item in opf.iter(f"{{{OPF_NS}}}item")

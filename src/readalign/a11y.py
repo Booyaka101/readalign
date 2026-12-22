@@ -25,8 +25,11 @@ PRESETS = ("apple-books",)
 #: Canonical rendition vocabulary URI (EPUB 3.3 reserved prefix).
 _RENDITION_PREFIX = "rendition: http://www.idpf.org/vocab/rendition/#"
 
-#: High-contrast soft blue tint suited to Apple Books light mode (dark mode in package.py).
+#: High-contrast soft blue tint suited to Apple Books light mode.
 APPLE_BOOKS_HIGHLIGHT_COLOR = "#cfe5ff"
+
+#: Semi-transparent dark-mode highlight suited to Apple Books dark themes.
+APPLE_BOOKS_DARK_HIGHLIGHT_COLOR = "rgba(96, 165, 250, 0.32)"
 
 _DEFAULT_SUMMARY = "This publication includes synchronized audio and text."
 _ACCESS_MODE_VALUES = ("textual", "auditory")
@@ -142,6 +145,7 @@ def apply_preset_metadata(
             "preset": preset,
             "fixed_layout": fixed_layout,
             "highlight_color": APPLE_BOOKS_HIGHLIGHT_COLOR,
+            "dark_highlight_color": APPLE_BOOKS_DARK_HIGHLIGHT_COLOR,
         }
     raise InputError(f"unknown preset '{preset}': expected one of {', '.join(PRESETS)}")
 

@@ -723,10 +723,19 @@ def test_word_granularity_combined_with_external_audio_passes_check(aligned, tmp
 
 
 def test_default_highlight_css_includes_dark_mode_rule():
-    from readalign.package import ACTIVE_CLASS_CSS, build_highlight_css
+    from readalign.package import (
+        ACTIVE_CLASS_CSS,
+        DEFAULT_DARK_HIGHLIGHT,
+        DEFAULT_LIGHT_HIGHLIGHT,
+        build_highlight_css,
+    )
 
     assert "@media (prefers-color-scheme: dark)" in ACTIVE_CLASS_CSS
     assert f".{ACTIVE_CLASS}" in ACTIVE_CLASS_CSS
+    assert f"background-color: {DEFAULT_LIGHT_HIGHLIGHT};" in ACTIVE_CLASS_CSS
+    assert f"background-color: {DEFAULT_DARK_HIGHLIGHT};" in ACTIVE_CLASS_CSS
+    assert "color: inherit;" in ACTIVE_CLASS_CSS
+    assert "#111111" not in ACTIVE_CLASS_CSS
     assert build_highlight_css() == ACTIVE_CLASS_CSS
 
 
@@ -738,7 +747,10 @@ def test_build_highlight_css_accepts_safe_colors(color):
     from readalign.package import build_highlight_css
 
     css = build_highlight_css(color=color)
-    assert f"background-color: {color};" in css
+    assert css.count(f"background-color: {color};") == 2
+    assert "#2b4c7e" not in css
+    assert "#111111" not in css
+    assert "color: inherit;" in css
     assert "@media (prefers-color-scheme: dark)" in css
 
 
@@ -769,8 +781,34 @@ def test_build_highlight_css_custom_css_and_injection_guard():
     combined = build_highlight_css(color="#ffe066", custom_css="p { line-height: 1.5; }")
     assert "background-color: #ffe066;" in combined
     assert "p { line-height: 1.5; }" in combined
+    commented = f".{ACTIVE_CLASS} {{ content: '}}'; /* {{ */ }}"
+    assert build_highlight_css(custom_css=commented) == commented + "\n"
     with pytest.raises(InputError):
         build_highlight_css(custom_css="</style><script>alert(1)</script>")
+
+
+@pytest.mark.parametrize(
+    "bad_css",
+    [
+        "@import url('https://evil.example/a.css');",
+        "@IMPORT 'https://evil.example/a.css';",
+        "body { background: url(javascript:alert(1)); }",
+        "body { background: url (https://evil.example/bg.png); }",
+        "p { width: expression(alert(1)); }",
+        "</style><script>alert(1)</script>",
+        "<script>alert(1)</script>",
+        "p { color: red; }\x00",
+        "p { color: red; } } body { display: none; }",
+        "p { color: red;",
+        "p { content: 'unclosed; }",
+        "p { color: red; } /* unclosed",
+    ],
+)
+def test_build_highlight_css_rejects_unsafe_custom_css(bad_css):
+    from readalign.package import build_highlight_css
+
+    with pytest.raises(InputError):
+        build_highlight_css(custom_css=bad_css)
 
 
 def test_build_output_wires_highlight_accessibility_and_preset(aligned):
