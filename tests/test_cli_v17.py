@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import zipfile
+from urllib.parse import unquote
 
 import pytest
 
@@ -206,6 +208,12 @@ def test_build_v17_flags_check_and_patch(tmp_path, monkeypatch, capsys):
     assert out_epub.is_file()
     proof_html = tmp_path / "out-proof.html"
     assert proof_html.is_file()
+    proof_text = proof_html.read_text(encoding="utf-8")
+    proof_src = re.search(r'<audio[^>]*data-track="1"[^>]*src="([^"]+)"', proof_text)
+    assert proof_src is not None
+    assert "audio/part001" not in proof_src.group(1)
+    assert (proof_html.parent / unquote(proof_src.group(1))).resolve() == audio_file.resolve()
+    assert (proof_html.parent / unquote(proof_src.group(1))).is_file()
 
     report = json.loads(report_path.read_text(encoding="utf-8"))
     assert report["asr_backend"] == "faster-whisper"
@@ -365,6 +373,56 @@ def test_proof_subcommand_writes_bundle(tmp_path, monkeypatch):
     for name in ("proof-report.json", "pickups.md", "pickups.csv", "markers-reaper.csv",
                  "proof.html"):
         assert (out_dir / name).is_file()
+    proof_html = out_dir / "proof.html"
+    proof_text = proof_html.read_text(encoding="utf-8")
+    proof_src = re.search(r'<audio[^>]*data-track="1"[^>]*src="([^"]+)"', proof_text)
+    assert proof_src is not None
+    assert "audio/part001" not in proof_src.group(1)
+    assert (proof_html.parent / unquote(proof_src.group(1))).resolve() == audio_file.resolve()
+    assert (proof_html.parent / unquote(proof_src.group(1))).is_file()
+
+
+def test_invalid_chapters_fails_before_audio_prep_and_asr(tmp_path, monkeypatch):
+    src_epub = build_epub(str(tmp_path / "book.epub"))
+    audio_file = tmp_path / "book.mp3"
+    audio_file.write_bytes(b"ID3")
+    bad_chapters = tmp_path / "bad-chapters.json"
+    bad_chapters.write_text(json.dumps({"chapter1.xhtml": {"track": 1}}), encoding="utf-8")
+
+    def fail_prepare(*args, **kwargs):
+        raise AssertionError("prepare_tracks must not run for invalid --chapters")
+
+    def fail_transcribe(*args, **kwargs):
+        raise AssertionError("transcribe_tracks must not run for invalid --chapters")
+
+    monkeypatch.setattr(audio, "prepare_tracks", fail_prepare)
+    monkeypatch.setattr(asr, "transcribe_tracks", fail_transcribe)
+
+    with pytest.raises(InputError, match="chapter map"):
+        cli.run_build(
+            readalign.BuildOptions(
+                epub=src_epub,
+                audio=str(audio_file),
+                out=str(tmp_path / "out.epub"),
+                chapters=str(bad_chapters),
+            ).to_namespace()
+        )
+
+    proof_args = cli.build_parser().parse_args(
+        [
+            "proof",
+            "--epub",
+            src_epub,
+            "--audio",
+            str(audio_file),
+            "--out-dir",
+            str(tmp_path / "proof-out"),
+            "--chapters",
+            str(bad_chapters),
+        ]
+    )
+    with pytest.raises(InputError, match="chapter map"):
+        cli.run_proof(proof_args)
 
 
 def test_batch_and_watch_subcommands_forward_flags(tmp_path, monkeypatch):

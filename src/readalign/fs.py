@@ -72,3 +72,16 @@ def unique_filenames(names: list[str]) -> list[str]:
             used.add(name.casefold())
         result.append(name)
     return result
+
+
+def reserve_work_paths(work_dir: str, count: int, protected: list[str]) -> None:
+    """Reserve prepared audio and WAV paths before ffmpeg can overwrite any protected file."""
+    for index in range(1, count + 1):
+        scratch_paths = [
+            os.path.join(work_dir, "audio", f"part{index:03d}{suffix}")
+            for suffix in (".mp3", ".m4a", ".opus")
+        ]
+        scratch_paths.append(os.path.join(work_dir, "wav", f"part{index:03d}.wav"))
+        for path in scratch_paths:
+            if any(same_path(path, target) for target in protected):
+                raise InputError(f"the work directory would overwrite an input or output: {path}")

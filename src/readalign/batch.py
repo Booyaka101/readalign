@@ -189,6 +189,43 @@ def _discover_from_manifest(manifest_path: str, out_dir: str) -> list[BatchJob]:
     return jobs
 
 
+def pair_stem_files(epubs: list[str], audios: list[str]) -> list[tuple[str, str, str]]:
+    """Pair EPUB and audio files in the same directory by exact or normalized stem."""
+    ordered_epubs = sorted(epubs, key=natural_key)
+    ordered_audios = sorted(audios, key=natural_key)
+    audio_by_key: dict[str, list[int]] = {}
+    audio_by_norm: dict[str, list[int]] = {}
+    for a_idx, audio in enumerate(ordered_audios):
+        stem = os.path.splitext(os.path.basename(audio))[0]
+        audio_by_key.setdefault(stem.casefold(), []).append(a_idx)
+        audio_by_norm.setdefault(normalize_stem(stem), []).append(a_idx)
+
+    matched_epubs: dict[int, int] = {}
+    matched_audios: set[int] = set()
+    for lookup, key_fn in (
+        (audio_by_key, lambda s: s.casefold()),
+        (audio_by_norm, normalize_stem),
+    ):
+        for e_idx, epub in enumerate(ordered_epubs):
+            if e_idx in matched_epubs:
+                continue
+            key = key_fn(os.path.splitext(os.path.basename(epub))[0])
+            for a_idx in lookup.get(key, ()):
+                if a_idx not in matched_audios:
+                    matched_epubs[e_idx] = a_idx
+                    matched_audios.add(a_idx)
+                    break
+
+    return [
+        (
+            os.path.splitext(os.path.basename(ordered_epubs[e_idx]))[0],
+            ordered_epubs[e_idx],
+            ordered_audios[matched_epubs[e_idx]],
+        )
+        for e_idx in sorted(matched_epubs)
+    ]
+
+
 def _discover_from_library(library_dir: str, out_dir: str) -> list[BatchJob]:
     if not os.path.isdir(library_dir):
         raise InputError(f"library directory not found: {library_dir}")
@@ -207,6 +244,15 @@ def _discover_from_library(library_dir: str, out_dir: str) -> list[BatchJob]:
             (os.path.join(root, name) for name in files if is_audio_file(name)),
             key=natural_key,
         )
+        if len(epubs) >= 2 and direct_audio:
+            flat_pairs = pair_stem_files(epubs, direct_audio)
+            if flat_pairs:
+                for stem, epub_path, audio_path in flat_pairs:
+                    jobs.append(_make_job(stem, epub_path, audio_path, out_dir, used_ids))
+                continue
+            if os.path.abspath(root) == os.path.abspath(library_dir):
+                continue
+
         audio_target: str | None = None
         if len(direct_audio) == 1:
             audio_target = direct_audio[0]

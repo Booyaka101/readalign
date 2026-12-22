@@ -21,7 +21,7 @@ from .align import (
 from .audio import AudioTrack, discover_inputs, plan_tracks, prepare_tracks, require_ffmpeg
 from .epub import EpubPackage, load_epub
 from .errors import InputError
-from .fs import ensure_directory, same_path
+from .fs import ensure_directory, reserve_work_paths, same_path
 from .package import build_output, ensure_mimetype, validate_external_audio_base, write_epub
 from .smil import GRANULARITIES
 
@@ -446,12 +446,15 @@ def patch_epub(
     temporary = work_dir is None
     ensure_directory(active_work_dir, "work directory")
     try:
+        protected = [epub_path, align_json_path, resolved_out, *sources]
+        reserve_work_paths(active_work_dir, len(sources), protected)
         planned = plan_tracks(
             sources,
             audio_format=audio_format,
             split_chapters=split_chapters,
             max_track_minutes=max_track_minutes,
         )
+        reserve_work_paths(active_work_dir, len(planned), protected)
         tracks = prepare_tracks(
             sources,
             active_work_dir,

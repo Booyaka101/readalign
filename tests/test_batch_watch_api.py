@@ -139,6 +139,79 @@ def test_discover_pairs_library_dir(tmp_path):
     assert jobs[1].audio == os.path.abspath(str(lib / "Book Beta"))
 
 
+def test_discover_pairs_library_flat_multi_book_and_single_book_multitrack(tmp_path):
+    flat_lib = tmp_path / "flat_lib"
+    out = tmp_path / "out"
+    book1_epub = _touch(str(flat_lib / "book1.epub"))
+    book1_mp3 = _touch(str(flat_lib / "book1.mp3"))
+    book2_epub = _touch(str(flat_lib / "book2.epub"))
+    book2_mp3 = _touch(str(flat_lib / "book2.mp3"))
+    _touch(str(flat_lib / "orphan.epub"))
+    sub_epub = _touch(str(flat_lib / "Sub Book" / "sub.epub"))
+    sub_m4b = _touch(str(flat_lib / "Sub Book" / "sub.m4b"))
+
+    jobs = batch.discover_pairs(library_dir=str(flat_lib), out_dir=str(out))
+    assert [job.book_id for job in jobs] == ["book1", "book2", "sub-book"]
+    assert (jobs[0].epub, jobs[0].audio) == (
+        os.path.abspath(book1_epub),
+        os.path.abspath(book1_mp3),
+    )
+    assert (jobs[1].epub, jobs[1].audio) == (
+        os.path.abspath(book2_epub),
+        os.path.abspath(book2_mp3),
+    )
+    assert (jobs[2].epub, jobs[2].audio) == (
+        os.path.abspath(sub_epub),
+        os.path.abspath(sub_m4b),
+    )
+
+    single_lib = tmp_path / "single_lib"
+    _touch(str(single_lib / "solo.epub"))
+    _touch(str(single_lib / "part01.mp3"))
+    _touch(str(single_lib / "part02.mp3"))
+    single_jobs = batch.discover_pairs(library_dir=str(single_lib), out_dir=str(out))
+    assert [job.book_id for job in single_jobs] == ["solo"]
+    assert single_jobs[0].audio == os.path.abspath(str(single_lib))
+
+
+def test_batch_cmd_default_summary_uses_out_dir_and_handles_zero_jobs(tmp_path, monkeypatch):
+    empty_lib = tmp_path / "empty_lib"
+    empty_lib.mkdir()
+    out_dir = tmp_path / "batch_out"
+    rc = cli.main(["batch", "--library", str(empty_lib), "--out", str(out_dir), "--quiet"])
+    assert rc == 0
+    empty_summary = out_dir / "batch-summary.json"
+    assert empty_summary.is_file()
+    data = json.loads(empty_summary.read_text(encoding="utf-8"))
+    assert data["total"] == 0
+    assert data["jobs"] == []
+
+    epub = _touch(str(tmp_path / "book.epub"))
+    audio = _touch(str(tmp_path / "book.mp3"))
+    custom_dir = tmp_path / "custom_dest"
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(
+        json.dumps([{"epub": epub, "audio": audio, "out": str(custom_dir / "book.epub")}]),
+        encoding="utf-8",
+    )
+
+    def fake_build_book(options, *, log=None):
+        return readalign.BuildResult(
+            exit_code=0,
+            output=options.out,
+            report_path=options.report or str(custom_dir / "report.json"),
+            report={},
+            ok=True,
+        )
+
+    monkeypatch.setattr(readalign.api, "build_book", fake_build_book)
+    manifest_out = tmp_path / "manifest_out"
+    rc = cli.main(["batch", "--manifest", str(manifest), "--out", str(manifest_out), "--quiet"])
+    assert rc == 0
+    assert (manifest_out / "batch-summary.json").is_file()
+    assert not (custom_dir / "batch-summary.json").exists()
+
+
 def test_discover_pairs_separate_dirs_exact_and_fuzzy(tmp_path):
     ebooks = tmp_path / "ebooks"
     audios = tmp_path / "audios"

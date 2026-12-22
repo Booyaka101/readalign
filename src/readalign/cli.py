@@ -20,7 +20,7 @@ from urllib.parse import unquote
 
 from . import __version__
 from .errors import InputError, ReadAlignError
-from .fs import ensure_directory, is_within, same_path
+from .fs import ensure_directory, is_within, reserve_work_paths, same_path
 from .members import open_archive
 
 DEFAULT_MODEL = "large-v3-turbo"
@@ -279,15 +279,12 @@ def _dry_run_plan(package, tracks, log) -> int:
     return 0
 
 
-def _reserve_work_paths(work_dir: str, count: int, protected: list[str]) -> None:
-    """Reserve all prepared audio and WAV paths before ffmpeg can modify any protected file."""
-    for index in range(1, count + 1):
-        scratch_paths = [os.path.join(work_dir, "audio", f"part{index:03d}{suffix}")
-                         for suffix in (".mp3", ".m4a", ".opus")]
-        scratch_paths.append(os.path.join(work_dir, "wav", f"part{index:03d}.wav"))
-        for path in scratch_paths:
-            if any(same_path(path, target) for target in protected):
-                raise InputError(f"the work directory would overwrite an input or output: {path}")
+def _load_chapter_map(path: str | None):
+    if not path:
+        return None
+    from .align import load_chapter_map
+
+    return load_chapter_map(path)
 
 
 def _read_highlight_css(path: str | None) -> str | None:
@@ -320,9 +317,10 @@ def _transcribe_and_align(
     tracks,
     work_dir: str,
     *,
+    chapter_map: list[dict] | None = None,
     log,
 ) -> tuple[list, dict, object, dict[int, str], str | None]:
-    from .align import align, load_chapter_map
+    from .align import align
     from .asr import transcribe_tracks
     from .audio import decode_wav
 
@@ -351,8 +349,6 @@ def _transcribe_and_align(
         log(f"  {len(words)} words in {asr_info['seconds']}s on {asr_info['device']}")
 
     doc_hrefs = {index: doc.href for index, doc in enumerate(package.docs)}
-    chapters_path = getattr(args, "chapters", None)
-    chapter_map = load_chapter_map(chapters_path) if chapters_path else None
     effective_language = args.language or asr_info.get("language")
 
     log("aligning")
@@ -434,6 +430,7 @@ def run_build(args) -> int:
     accessibility_metadata = bool(getattr(args, "accessibility_metadata", False))
     preset = getattr(args, "preset", None)
     chapters_path = getattr(args, "chapters", None)
+    chapter_map = _load_chapter_map(chapters_path)
     asr_backend = getattr(args, "asr_backend", "auto")
     batch_size = getattr(args, "batch_size", 1)
     proof_report_opt = getattr(args, "proof_report", None)
@@ -496,14 +493,14 @@ def run_build(args) -> int:
         protected = [args.epub, out_path, report_path, *sources]
         if proof_report_path is not None:
             protected.append(proof_report_path)
-        _reserve_work_paths(work_dir, len(sources), protected)
+        reserve_work_paths(work_dir, len(sources), protected)
         planned = plan_tracks(
             sources,
             audio_format=args.audio_format,
             split_chapters=args.split_chapters,
             max_track_minutes=args.max_track_minutes,
         )
-        _reserve_work_paths(work_dir, len(planned), protected)
+        reserve_work_paths(work_dir, len(planned), protected)
         tracks = prepare_tracks(
             sources, work_dir, args.audio_bitrate, log=log,
             audio_format=args.audio_format, planned=planned,
@@ -512,7 +509,7 @@ def run_build(args) -> int:
             return _dry_run_plan(package, tracks, log)
 
         words, asr_info, result, doc_hrefs, effective_language = _transcribe_and_align(
-            args, package, sentences, tracks, work_dir, log=log
+            args, package, sentences, tracks, work_dir, chapter_map=chapter_map, log=log
         )
         effective_aligner = args.aligner or ("mms" if args.refine else None)
         if effective_aligner is not None:
@@ -618,6 +615,7 @@ def run_build(args) -> int:
         if proof_report_path is not None:
             from .proofing import write_proof_report
 
+            proof_audio_sources = summary["audio_hrefs"] if external_audio_base else None
             write_proof_report(
                 proof_report_path,
                 package=package,
@@ -626,7 +624,7 @@ def run_build(args) -> int:
                 asr_words=words,
                 report=report,
                 drift_threshold=args.drift_threshold,
-                audio_sources=summary["audio_hrefs"],
+                audio_sources=proof_audio_sources,
             )
             log(f"wrote proofing report to {proof_report_path}")
 
@@ -1087,6 +1085,7 @@ def run_proof(args) -> int:
         raise InputError("--long-pause-seconds must be a finite positive number")
     if not math.isfinite(args.min_confidence) or not 0 <= args.min_confidence <= 1:
         raise InputError("--min-confidence must be a finite fraction between 0 and 1")
+    chapter_map = _load_chapter_map(getattr(args, "chapters", None))
 
     out_dir = os.path.abspath(args.out_dir)
     if os.path.isfile(out_dir):
@@ -1098,12 +1097,12 @@ def run_proof(args) -> int:
     work_dir = tempfile.mkdtemp(prefix="readalign-proof-")
     try:
         protected = [args.epub, *sources]
-        _reserve_work_paths(work_dir, len(sources), protected)
+        reserve_work_paths(work_dir, len(sources), protected)
         planned = plan_tracks(sources)
-        _reserve_work_paths(work_dir, len(planned), protected)
+        reserve_work_paths(work_dir, len(planned), protected)
         tracks = prepare_tracks(sources, work_dir, "96k", log=log, planned=planned)
         words, asr_info, result, doc_hrefs, effective_language = _transcribe_and_align(
-            args, package, sentences, tracks, work_dir, log=log
+            args, package, sentences, tracks, work_dir, chapter_map=chapter_map, log=log
         )
         stats = document_stats(package, result)
         report = build_report(
@@ -1208,12 +1207,13 @@ def run_batch_cmd(args) -> int:
         manifest_path=args.manifest,
         out_dir=args.out,
     )
+    summary_path = args.summary or os.path.join(os.path.abspath(args.out), "batch-summary.json")
     summary = run_batch(
         jobs,
         resume=args.resume,
         fail_fast=args.fail_fast,
         build_fn=_build_fn_from_args(args, log),
-        summary_path=args.summary,
+        summary_path=summary_path,
         log=log,
     )
     return 0 if summary["failed"] == 0 else 1

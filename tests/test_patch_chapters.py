@@ -228,3 +228,47 @@ def test_patch_epub_refuses_overwriting_input(tmp_path):
         patch_epub(epub_path, "unused.mp3", align_path, epub_path)
     with pytest.raises(InputError, match="overwrite"):
         patch_epub(epub_path, "unused.mp3", align_path, align_path)
+
+
+def test_patch_epub_rejects_work_dir_overwriting_input_or_output(tmp_path, monkeypatch):
+    from readalign import patch as patch_mod
+
+    epub_path = build_epub(str(tmp_path / "book.epub"))
+    align_path = _write_json(
+        tmp_path / "align.json",
+        {"alignment": [{"id": "ra-1-1", "document": "chapter1.xhtml", "start": 0.0, "end": 1.0}]},
+    )
+    work_dir = tmp_path / "work"
+    audio_dir = work_dir / "audio"
+    audio_dir.mkdir(parents=True)
+    source_mp3 = audio_dir / "part001.mp3"
+    source_mp3.write_bytes(b"ID3")
+
+    monkeypatch.setattr(patch_mod, "require_ffmpeg", lambda: None)
+    monkeypatch.setattr(patch_mod, "discover_inputs", lambda path: [str(source_mp3)])
+
+    def fail_plan(*args, **kwargs):
+        raise AssertionError("plan_tracks/ffmpeg must not run when work_dir collides")
+
+    monkeypatch.setattr(patch_mod, "plan_tracks", fail_plan)
+
+    with pytest.raises(InputError, match="work directory would overwrite"):
+        patch_epub(
+            epub_path,
+            str(source_mp3),
+            align_path,
+            str(tmp_path / "out.epub"),
+            work_dir=str(work_dir),
+        )
+
+    other_mp3 = tmp_path / "safe.mp3"
+    other_mp3.write_bytes(b"ID3")
+    monkeypatch.setattr(patch_mod, "discover_inputs", lambda path: [str(other_mp3)])
+    with pytest.raises(InputError, match="work directory would overwrite"):
+        patch_epub(
+            epub_path,
+            str(other_mp3),
+            align_path,
+            str(source_mp3),
+            work_dir=str(work_dir),
+        )

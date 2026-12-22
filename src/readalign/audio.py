@@ -58,6 +58,7 @@ class AudioTrack:
     chapters: list[Chapter] = field(default_factory=list)
     transcoded: bool = False
     wav_path: str | None = None
+    source_offset: float = 0.0
 
     @property
     def end(self) -> float:
@@ -424,6 +425,7 @@ def prepare_tracks(
                 offset=offset,
                 chapters=chapters,
                 transcoded=item.transcode,
+                source_offset=item.start if item.split else 0.0,
             )
         )
         offset += duration

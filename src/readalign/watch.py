@@ -15,6 +15,7 @@ from .batch import (
     invoke_build,
     is_audio_file,
     make_book_id,
+    pair_stem_files,
     pick_audio_target,
 )
 from .errors import InputError
@@ -72,8 +73,8 @@ def _fingerprint(base_dir: str, files: list[str]) -> tuple[str, float]:
 
 def _scan_candidates(in_dir: str, out_dir: str) -> list[_Candidate]:
     entries = sorted(os.listdir(in_dir))
-    flat_epubs: dict[str, tuple[str, str]] = {}
-    flat_audios: dict[str, str] = {}
+    flat_epubs: list[str] = []
+    flat_audios: list[str] = []
     candidates: list[_Candidate] = []
     used_ids: set[str] = set()
 
@@ -101,12 +102,10 @@ def _scan_candidates(in_dir: str, out_dir: str) -> list[_Candidate]:
     for name in entries:
         full = os.path.join(in_dir, name)
         if os.path.isfile(full):
-            stem, ext = os.path.splitext(name)
-            ext_lower = ext.lower()
-            if ext_lower == ".epub":
-                flat_epubs[stem.casefold()] = (stem, full)
+            if name.lower().endswith(".epub"):
+                flat_epubs.append(full)
             elif is_audio_file(name):
-                flat_audios.setdefault(stem.casefold(), full)
+                flat_audios.append(full)
         elif os.path.isdir(full):
             sub_epubs = sorted(
                 os.path.join(full, item)
@@ -120,11 +119,7 @@ def _scan_candidates(in_dir: str, out_dir: str) -> list[_Candidate]:
                 continue
             candidates.append(build_candidate(name, sub_epubs[0], audio_target))
 
-    for key in sorted(flat_epubs):
-        audio = flat_audios.get(key)
-        if audio is None:
-            continue
-        stem, epub = flat_epubs[key]
+    for stem, epub, audio in pair_stem_files(flat_epubs, flat_audios):
         candidates.append(build_candidate(stem, epub, audio))
 
     return candidates

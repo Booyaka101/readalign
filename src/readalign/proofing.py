@@ -16,7 +16,8 @@ import json
 import os
 from collections import Counter
 from itertools import pairwise
-from urllib.parse import urlparse
+from pathlib import Path
+from urllib.parse import quote, urlparse
 
 from .align import CONFIDENT, AlignmentResult, TimedSentence, _track_for
 from .asr import Word
@@ -30,7 +31,7 @@ from .textnorm import tokenize_words
 
 SUPPORTED_DAWS = ("reaper", "audition", "protools")
 
-_SAFE_URI_SCHEMES = {"", "http", "https", "file"}
+_SAFE_URI_SCHEMES = {"", "http", "https"}
 
 _KIND_COLORS = {
     "omission": "E11D48",
@@ -55,8 +56,10 @@ _KIND_LABELS = {
 }
 
 
-def _safe_audio_uri(uri: str | None) -> str | None:
-    """Allow relative paths and safe web/file URIs; reject javascript:/data:/vbscript:."""
+def _safe_audio_uri(
+    uri: str | None, *, trusted_file_uris: set[str] | None = None
+) -> str | None:
+    """Allow relative paths and safe web URIs; allow file:// only when explicitly trusted."""
     if not uri:
         return None
     cleaned = uri.strip()
@@ -64,10 +67,23 @@ def _safe_audio_uri(uri: str | None) -> str | None:
         return None
     if any(ord(ch) < 32 for ch in cleaned):
         return None
-    parsed = urlparse(cleaned)
-    if parsed.scheme.lower() not in _SAFE_URI_SCHEMES:
+    scheme = urlparse(cleaned).scheme.lower()
+    if scheme == "file":
+        return cleaned if trusted_file_uris and cleaned in trusted_file_uris else None
+    if scheme not in _SAFE_URI_SCHEMES:
         return None
     return cleaned
+
+
+def local_audio_uri(source_path: str, base_dir: str) -> str:
+    """Return a relative POSIX path from ``base_dir`` to ``source_path``, or a file:// URI."""
+    abs_source = os.path.abspath(source_path)
+    abs_base = os.path.abspath(base_dir)
+    try:
+        rel = os.path.relpath(abs_source, abs_base)
+    except ValueError:
+        return Path(abs_source).resolve().as_uri()
+    return quote(Path(rel).as_posix(), safe="/")
 
 
 def _single_line(text: str) -> str:
@@ -271,7 +287,9 @@ def analyze_narration(
             "index": track.index,
             "audio_file": os.path.basename(track.source),
             "href": track.href,
+            "source": track.source,
             "offset": round(track.offset, 3),
+            "source_offset": round(track.source_offset, 3),
             "duration": round(track.duration, 3),
         }
         for track in ordered_tracks
@@ -836,6 +854,8 @@ def build_proof_html(
     *,
     title: str | None = None,
     audio_sources: dict[int, str] | None = None,
+    track_time_offsets: dict[int, float] | None = None,
+    trusted_file_uris: set[str] | None = None,
 ) -> str:
     """Build a self-contained, XSS-safe, dark-mode-aware HTML proofing report."""
     metrics = report_metrics(report)
@@ -844,7 +864,7 @@ def build_proof_html(
 
     safe_sources: dict[int, str] = {}
     for index, uri in (audio_sources or {}).items():
-        checked = _safe_audio_uri(uri)
+        checked = _safe_audio_uri(uri, trusted_file_uris=trusted_file_uris)
         if checked is not None:
             safe_sources[int(index)] = checked
 
@@ -898,12 +918,13 @@ def build_proof_html(
 
         track_idx = int(issue.get("track_index", 0) or 0)
         track_time = max(0.0, float(issue.get("track_time", 0.0) or 0.0))
-        time_label = format_clock(track_time)
+        seek_time = max(0.0, track_time + float((track_time_offsets or {}).get(track_idx, 0.0)))
+        time_label = format_clock(seek_time)
         audio_file = str(issue.get("audio_file", ""))
         seek_label = time_label + (f" ({audio_file})" if audio_file else "")
         seek_btn = (
             f'<button type="button" class="seek-btn" data-track="{track_idx}" '
-            f'data-time="{track_time:.3f}">&#9654; {html.escape(seek_label)}</button>'
+            f'data-time="{seek_time:.3f}">&#9654; {html.escape(seek_label)}</button>'
         )
 
         diff_html = _word_diff_html(
@@ -982,14 +1003,30 @@ def write_proof_report(
     issues = _collect_report_issues(
         package, result, tracks, asr_words, report, drift_threshold=drift_threshold
     )
-    resolved_audio = audio_sources
-    if resolved_audio is None:
-        resolved_audio = {track.index: track.href for track in tracks}
+    resolved_audio: dict[int, str]
+    track_time_offsets: dict[int, float] | None = None
+    trusted_file_uris: set[str] | None = None
+    if audio_sources is None:
+        base_dir = os.path.dirname(os.path.abspath(path))
+        resolved_audio = {}
+        track_time_offsets = {}
+        trusted_file_uris = set()
+        for track in tracks:
+            uri = local_audio_uri(track.source, base_dir)
+            resolved_audio[track.index] = uri
+            if uri.lower().startswith("file:"):
+                trusted_file_uris.add(uri)
+            if track.source_offset > 0:
+                track_time_offsets[track.index] = track.source_offset
+    else:
+        resolved_audio = audio_sources
     page = build_proof_html(
         report,
         issues,
         title=package.title(),
         audio_sources=resolved_audio,
+        track_time_offsets=track_time_offsets,
+        trusted_file_uris=trusted_file_uris,
     )
     ensure_directory(os.path.dirname(os.path.abspath(path)), "proof report directory")
     write_text(path, page)
@@ -1044,13 +1081,30 @@ def write_proof_bundle(
         "analysis": analysis,
         **({"report": report} if report is not None else {}),
     }
-    resolved_audio = audio_sources
-    if resolved_audio is None:
-        resolved_audio = {
-            int(track["index"]): str(track["href"])
-            for track in analysis.get("tracks", [])
-            if "index" in track and track.get("href")
-        }
+    resolved_audio: dict[int, str]
+    track_time_offsets: dict[int, float] | None = None
+    trusted_file_uris: set[str] | None = None
+    if audio_sources is None:
+        resolved_audio = {}
+        track_time_offsets = {}
+        trusted_file_uris = set()
+        for track in analysis.get("tracks", []):
+            if "index" not in track:
+                continue
+            idx = int(track["index"])
+            source = track.get("source")
+            if source:
+                uri = local_audio_uri(str(source), out_dir)
+                resolved_audio[idx] = uri
+                if uri.lower().startswith("file:"):
+                    trusted_file_uris.add(uri)
+                src_offset = float(track.get("source_offset", 0.0) or 0.0)
+                if src_offset > 0:
+                    track_time_offsets[idx] = src_offset
+            elif track.get("href"):
+                resolved_audio[idx] = str(track["href"])
+    else:
+        resolved_audio = audio_sources
 
     write_text(json_path, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
     write_text(md_path, export_pickups_markdown(analysis))
@@ -1062,6 +1116,8 @@ def write_proof_bundle(
             report if report is not None else _fallback_report(analysis),
             analysis.get("issues", []),
             audio_sources=resolved_audio,
+            track_time_offsets=track_time_offsets,
+            trusted_file_uris=trusted_file_uris,
         ),
     )
 

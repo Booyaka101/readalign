@@ -5,7 +5,10 @@ from __future__ import annotations
 import csv
 import io
 import json
+import os
+import re
 from pathlib import Path
+from urllib.parse import unquote
 
 import pytest
 
@@ -116,12 +119,18 @@ def test_build_proof_html_escapes_untrusted_text_and_blocks_bad_audio_uris(tmp_p
         report,
         issues,
         title=xss_payload,
-        audio_sources={1: "javascript:alert(9)", 2: "data:text/html,<script>", 3: "ok.mp3"},
+        audio_sources={
+            1: "javascript:alert(9)",
+            2: "data:text/html,<script>",
+            3: "file:///etc/passwd",
+            4: "ok.mp3",
+        },
     )
     assert "<script>alert(" not in page
     assert "<img src=x" not in page
     assert "javascript:alert(9)" not in page
     assert "data:text/html" not in page
+    assert "file:///etc/passwd" not in page
     assert "&lt;script&gt;alert(1)&lt;/script&gt;" in page
     assert 'src="ok.mp3"' in page
 
@@ -315,6 +324,134 @@ def test_exports_and_bundle_creation(tmp_path):
     html_text = Path(bundle["html"]).read_text(encoding="utf-8")
     assert 'src="audio/part001.mp3"' in html_text
     assert 'src="audio/part002.mp3"' in html_text
+
+
+def test_write_proof_report_local_audio_and_split_offsets(tmp_path, monkeypatch):
+    package, _, words, tracks, result = _prepared(tmp_path)
+    source_audio = tmp_path / "media" / "mono book.m4b"
+    source_audio.parent.mkdir(parents=True, exist_ok=True)
+    source_audio.write_bytes(b"fake-m4b")
+    tracks[0].source = str(source_audio)
+    tracks[0].offset = 10.0
+    tracks[0].source_offset = 120.0
+    result.timed[0].track_index = tracks[0].index
+    result.timed[0].start = 15.5
+    result.timed[0].end = 18.0
+    result.timed[0].drift = 5.5
+    report = _report(tmp_path, package, result, tracks)
+
+    html_path = tmp_path / "out" / "proof.html"
+    write_proof_report(
+        str(html_path),
+        package=package,
+        result=result,
+        tracks=tracks,
+        asr_words=words,
+        report=report,
+        drift_threshold=2.5,
+    )
+    content = html_path.read_text(encoding="utf-8")
+    src_match = re.search(r'<audio[^>]*data-track="1"[^>]*src="([^"]+)"', content)
+    assert src_match is not None
+    src = src_match.group(1)
+    assert "audio/part001" not in src
+    assert (html_path.parent / unquote(src)).resolve() == source_audio.resolve()
+    assert (html_path.parent / unquote(src)).is_file()
+    # book_time 15.5 - track.offset 10.0 = track_time 5.5; + source_offset 120.0 = 125.5
+    assert 'data-time="125.500"' in content
+
+    # Remote audio keeps https:// URL and seeks relative to the split track (5.5s).
+    remote_html = tmp_path / "out" / "remote-proof.html"
+    write_proof_report(
+        str(remote_html),
+        package=package,
+        result=result,
+        tracks=tracks,
+        asr_words=words,
+        report=report,
+        drift_threshold=2.5,
+        audio_sources={1: "https://cdn.example.com/audio/part001.m4a"},
+    )
+    remote_content = remote_html.read_text(encoding="utf-8")
+    assert 'src="https://cdn.example.com/audio/part001.m4a"' in remote_content
+    assert 'data-time="5.500"' in remote_content
+
+    # Cross-drive fallback emits a trusted file:// URI.
+    real_relpath = os.path.relpath
+
+    def cross_drive_relpath(path, start=None):
+        raise ValueError("path is on mount 'C:', start on mount 'D:'")
+
+    monkeypatch.setattr(os.path, "relpath", cross_drive_relpath)
+    try:
+        cross_html = tmp_path / "out" / "cross-proof.html"
+        write_proof_report(
+            str(cross_html),
+            package=package,
+            result=result,
+            tracks=tracks,
+            asr_words=words,
+            report=report,
+            drift_threshold=2.5,
+        )
+    finally:
+        monkeypatch.setattr(os.path, "relpath", real_relpath)
+    cross_content = cross_html.read_text(encoding="utf-8")
+    expected_uri = source_audio.resolve().as_uri()
+    assert f'src="{expected_uri}"' in cross_content
+
+
+def test_write_proof_bundle_uses_real_source_and_source_offset(tmp_path):
+    audio_file = tmp_path / "audiobook.m4b"
+    audio_file.write_bytes(b"fake")
+    analysis = {
+        "version": 1,
+        "summary": {
+            "total_issues": 1,
+            "omission": 1,
+            "insertion": 0,
+            "substitution": 0,
+            "long_pause": 0,
+            "sentences_checked": 2,
+            "skipped_sentences": 0,
+            "long_pause_seconds": 2.5,
+            "min_confidence": 0.75,
+        },
+        "issues": [
+            {
+                "id": "P-0001",
+                "kind": "omission",
+                "document": "chapter1.xhtml",
+                "sentence_id": "ra-1-1",
+                "track_index": 2,
+                "audio_file": "audiobook.m4b",
+                "book_time": 135.0,
+                "track_time": 15.0,
+                "duration": 1.0,
+                "book_text": "hello",
+                "spoken_text": "",
+                "context": "hello world",
+            }
+        ],
+        "tracks": [
+            {
+                "index": 2,
+                "audio_file": "audiobook.m4b",
+                "href": "audio/part002.m4a",
+                "source": str(audio_file),
+                "offset": 120.0,
+                "source_offset": 120.0,
+                "duration": 60.0,
+            }
+        ],
+    }
+    bundle = write_proof_bundle(str(tmp_path / "bundle"), analysis)
+    html_path = Path(bundle["html"])
+    html_text = html_path.read_text(encoding="utf-8")
+    src_match = re.search(r'<audio[^>]*data-track="2"[^>]*src="([^"]+)"', html_text)
+    assert src_match is not None
+    assert (html_path.parent / unquote(src_match.group(1))).resolve() == audio_file.resolve()
+    assert 'data-time="135.000"' in html_text
 
 
 def test_analyze_narration_handles_empty_alignment(tmp_path):
