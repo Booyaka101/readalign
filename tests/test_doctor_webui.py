@@ -391,12 +391,19 @@ class TestLiveStudioServer:
         assert headers["x-content-type-options"] == "nosniff"
         html_text = body.decode("utf-8")
 
-        # Editorial Warm Paper / Warm Charcoal + Terracotta tokens, zero blue-slate or CDN
-        assert "#faf9f5" in html_text
-        assert "#141412" in html_text
-        assert "#b45338" in html_text
+        # Booyaka Instrument Warm Stone / Matte Carbon + Signal Terracotta tokens, zero CDN
+        assert "#f6f5f0" in html_text
+        assert "#111110" in html_text
+        assert "#c24d2c" in html_text
+        assert "#e06c47" in html_text
         assert "#0f172a" not in html_text.lower()
         assert "#1e293b" not in html_text.lower()
+        assert "booyaka:theme" in html_text
+        assert 'class="brand-mark"' in html_text
+        assert "01 \u00b7 INPUTS" in html_text
+        assert "02 \u00b7 CONFIGURATION" in html_text
+        assert "03 \u00b7 EXECUTION" in html_text
+        assert "Booyaka101 \u00b7 Local-first, zero upload" in html_text
         assert "https://" not in html_text
         assert "http://" not in html_text
         assert "\u2014" not in html_text

@@ -900,8 +900,13 @@ def test_proof_html_theme_toggle_triage_and_exports_syntax_valid(tmp_path):
     package, _, _, tracks, result = _prepared(tmp_path)
     report = _report(tmp_path, package, result, tracks)
     page = build_proof_html(report, [], audio_sources={1: "audio/p1.mp3"})
-    assert "#faf9f5" in page and "#141412" in page
+    # Booyaka Instrument Warm Stone / Matte Carbon + Signal Terracotta tokens
+    assert "#f6f5f0" in page and "#111110" in page
+    assert "#c24d2c" in page and "#e06c47" in page
     assert "#0f172a" not in page.lower() and "#1e293b" not in page.lower()
+    assert "booyaka:theme" in page
+    assert 'class="brand-mark"' in page
+    assert "Booyaka101 \u00b7 Local-first proofing workbench \u00b7 Press ? for shortcuts" in page
     assert 'data-action="toggle-theme"' in page
     assert 'data-theme="dark"' in page
     assert "PRE_ROLL = 0.6" in page
