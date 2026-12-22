@@ -1937,7 +1937,7 @@ button, input, select { font: inherit; color: inherit; }
   min-width: 180px;
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 8px;
 }
 .scrubber-meta {
   display: flex;

@@ -2525,6 +2525,7 @@ details.adv-drawer[open] .adv-chevron {
   font-family: var(--font-mono);
   font-size: 10.5px;
   color: var(--ink-3);
+  white-space: nowrap;
 }
 .rail-status-hint {
   overflow: hidden;
@@ -2582,7 +2583,8 @@ details.adv-drawer[open] .adv-chevron {
   letter-spacing: -0.03em;
   line-height: 1.15;
   color: var(--ink);
-  max-width: 24ch;
+  max-width: 28ch;
+  text-wrap: balance;
 }
 .idle-hero p {
   margin: 0;
@@ -2614,16 +2616,19 @@ details.adv-drawer[open] .adv-chevron {
   font-weight: 700;
   letter-spacing: 0.08em;
   color: var(--accent);
+  white-space: nowrap;
 }
 .pipe-name {
   font-size: 13px;
   font-weight: 650;
   color: var(--ink);
+  white-space: nowrap;
 }
 .pipe-desc {
   font-family: var(--font-mono);
   font-size: 11px;
   color: var(--ink-3);
+  white-space: nowrap;
 }
 .spec-table {
   display: grid;
@@ -2907,6 +2912,11 @@ details.adv-drawer[open] .adv-chevron {
   white-space: nowrap;
 }
 .bar-btn:hover { background: var(--surface-subtle); border-color: var(--ink-3); }
+.bar-btn.is-active {
+  border-color: var(--accent);
+  color: var(--accent-ink);
+  background: var(--accent-soft);
+}
 .bar-btn-primary {
   background: var(--accent);
   border-color: var(--accent);
@@ -3128,7 +3138,8 @@ details.adv-drawer[open] .adv-chevron {
   font-size: 11.5px;
   line-height: 1.55;
   overflow-x: auto;
-  white-space: pre;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 /* Responsive Vertical Stack (< 960px) */
@@ -3358,7 +3369,7 @@ _STUDIO_JS = r"""
     }
     if (idleHeadline) {
       idleHeadline.textContent = mode === "build"
-        ? "Turn any audiobook and ebook into a Read-Along EPUB 3."
+        ? "Turn any audiobook and ebook into a Read-Along EPUB\u00a03."
         : "Catch narrator misreads, omissions, and pauses locally.";
     }
     if (idleSubcopy) {
@@ -3477,7 +3488,7 @@ _STUDIO_JS = r"""
         hintEl.textContent = "Uploading files...";
       } else if (!ready) {
         hintEl.textContent = state.inputMode === "upload"
-          ? "Add EPUB + audio to start"
+          ? "Add EPUB + audio"
           : "Enter EPUB + audio paths";
       } else {
         hintEl.textContent = "Ready";
@@ -3894,9 +3905,14 @@ _STUDIO_JS = r"""
       var logBtn = document.createElement("button");
       logBtn.type = "button";
       logBtn.className = "bar-btn";
+      logBtn.setAttribute("aria-expanded", "false");
       logBtn.textContent = "Console Log";
       logBtn.addEventListener("click", function () {
-        if (completedLogDrawer) { completedLogDrawer.classList.toggle("hidden"); }
+        if (completedLogDrawer) {
+          var isHidden = completedLogDrawer.classList.toggle("hidden");
+          logBtn.classList.toggle("is-active", !isHidden);
+          logBtn.setAttribute("aria-expanded", String(!isHidden));
+        }
       });
       resultActionsEl.appendChild(logBtn);
 
@@ -4389,7 +4405,7 @@ def render_studio_html(
         '<div class="idle-wrap">\n'
         '<div class="idle-hero">\n'
         '<div class="idle-eyebrow">Local Audiobook Production Instrument</div>\n'
-        '<h2 id="idle-headline">Turn any audiobook and ebook into a Read-Along EPUB 3.</h2>\n'
+        '<h2 id="idle-headline">Turn any audiobook and ebook into a Read-Along EPUB&nbsp;3.</h2>\n'
         '<p id="idle-subcopy">'
         "Drop a DRM-free EPUB and matching narration on the left. Whisper alignment, SMIL "
         "packaging, and interactive proofing run directly on your machine.</p>\n"
