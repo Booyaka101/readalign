@@ -29,8 +29,26 @@
   token-stream alignment, compound/hyphenation suppression, ASR confidence flagging, consistent
   `source_offset` timing, warm paper/charcoal light/dark themes, Read-Along live view, sticky DAW
   transport bar (clip/continuous modes), keyboard shortcuts, and client-side triage exports.
+- New: `readalign ui` (local loopback Studio Web Workbench with drag-and-drop EPUB + audiobook
+  uploads, live doctor badges, human presets, and Range-capable proof playback), `readalign doctor`
+  (`--json`) environment diagnostics for Python, `ffmpeg`/`ffprobe`, CUDA/MLX/CPU acceleration,
+  optional extras, and `epubcheck`, and `readalign view <proof.html>` standalone Range-capable
+  report server.
+- New: ergonomic CLI shorthand and smart defaults: `build` and `proof` accept positional EPUB and
+  audio arguments in either order while keeping `--epub`/`--audio`/`--out`/`--out-dir` fully
+  supported; `--out` defaults to `<epub-stem>-readalong.epub` (`build`) or
+  `<epub-stem>-patched.epub` (`patch`), `--out-dir` defaults to `<epub-stem>-proof` (`proof`),
+  and `--open` on `build` (enabling `--proof-report` automatically when unset) or `proof` serves
+  and opens the report when finished.
+- New: proofing noise-reduction and accuracy improvements: heading sentences (`h1`-`h6`) are
+  tracked on `Sentence.is_heading` and suppress false `long_pause` flags; low-ASR-confidence
+  guesses are filtered out of `pickups.md`, `pickups.csv`, and DAW markers by default with a
+  transparent count in `pickups.md` (opt back in with `proof --include-low-confidence` or
+  `ProofOptions.include_low_confidence=True`, or toggle in `proof.html` where `Hide low-ASR noise`
+  is checked by default when low-ASR items exist).
 - New: public Python API (`BuildOptions`, `BuildResult`, `PatchOptions`, `ProofOptions`,
-  `build_book`, `check_book`, `patch_book`, `proof_book`, `batch_build`),
+  `build_book`, `check_book`, `patch_book`, `proof_book`, `batch_build`, `diagnose_environment`,
+  `format_doctor_report`),
   `readalign batch` (library, paired folders, CSV/JSON manifests, `--resume`), `readalign watch`,
   `Dockerfile` / `docker-compose.yml` (with optional `INSTALL_CUDA=1` build arg), and an optional
   Calibre plugin under `contrib/calibre-plugin/` (never writes outputs inside Calibre's library).

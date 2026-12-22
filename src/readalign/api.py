@@ -11,6 +11,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from . import cli
+from .doctor import diagnose_environment, format_doctor_report
 from .errors import InputError
 
 LogCallback = Callable[..., object]
@@ -204,6 +205,7 @@ class ProofOptions:
     long_pause_seconds: float = 2.5
     min_confidence: float = 0.75
     daw: str = "reaper"
+    include_low_confidence: bool = False
     quiet: bool = False
 
     def to_namespace(self) -> argparse.Namespace:
@@ -228,6 +230,7 @@ class ProofOptions:
             long_pause_seconds=self.long_pause_seconds,
             min_confidence=self.min_confidence,
             daw=self.daw,
+            include_low_confidence=self.include_low_confidence,
             quiet=self.quiet,
         )
 
@@ -380,3 +383,18 @@ def check_book(
         accessibility=accessibility,
         preset=preset,
     )
+
+
+__all__ = [
+    "BuildOptions",
+    "BuildResult",
+    "PatchOptions",
+    "ProofOptions",
+    "batch_build",
+    "build_book",
+    "check_book",
+    "diagnose_environment",
+    "format_doctor_report",
+    "patch_book",
+    "proof_book",
+]

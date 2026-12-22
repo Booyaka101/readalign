@@ -133,12 +133,18 @@ def build_parser() -> argparse.ArgumentParser:
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     build = subparsers.add_parser("build", help="align an audiobook to an ebook and write an EPUB")
-    build.add_argument("--audio", required=True,
+    build.add_argument("inputs", nargs="*", metavar="INPUT",
+                       help="optional positional EPUB and audio input in either order")
+    build.add_argument("--audio", default=None,
                        help="audio file, or a directory of numbered files, or a glob")
-    build.add_argument("--epub", required=True, help="the matching DRM-free EPUB")
-    build.add_argument("--out", required=True, help="path of the EPUB to write")
+    build.add_argument("--epub", default=None, help="the matching DRM-free EPUB")
+    build.add_argument("--out", default=None,
+                       help="path of the EPUB to write (default: <epub-stem>-readalong.epub)")
     build.add_argument("--report", default=None, metavar="PATH",
                        help="JSON report path (default: readalign-report.json beside --out)")
+    build.add_argument("--open", action="store_true", default=False,
+                       help="serve and open the proof report in your browser when done "
+                            "(enables --proof-report if not set)")
     build.add_argument("--dry-run", action="store_true",
                        help="probe the inputs and print the plan without transcribing")
     _add_build_passthrough_options(build)
@@ -160,7 +166,9 @@ def build_parser() -> argparse.ArgumentParser:
     patch.add_argument("--audio", required=True,
                        help="audio file, or a directory of numbered files, or a glob")
     patch.add_argument("--align", required=True, help="path to align.json from a previous build")
-    patch.add_argument("--out", required=True, help="path of the patched EPUB to write")
+    patch.add_argument("--out", default=None,
+                       help="path of the patched EPUB to write "
+                            "(default: <epub-stem>-patched.epub)")
     _add_packaging_options(patch)
     patch.add_argument("--skip-doc", action="append", default=[], metavar="PATTERN",
                        help="skip spine document matching href/filename/glob (repeatable)")
@@ -179,10 +187,13 @@ def build_parser() -> argparse.ArgumentParser:
     proof = subparsers.add_parser(
         "proof", help="analyze narration discrepancies and export pickup/DAW proofing files"
     )
-    proof.add_argument("--epub", required=True, help="the matching DRM-free EPUB")
-    proof.add_argument("--audio", required=True,
+    proof.add_argument("inputs", nargs="*", metavar="INPUT",
+                       help="optional positional EPUB and audio input in either order")
+    proof.add_argument("--epub", default=None, help="the matching DRM-free EPUB")
+    proof.add_argument("--audio", default=None,
                        help="audio file, or a directory of numbered files, or a glob")
-    proof.add_argument("--out-dir", required=True, help="directory for proofing bundle outputs")
+    proof.add_argument("--out-dir", default=None,
+                       help="directory for proofing bundle outputs (default: <epub-stem>-proof)")
     _add_asr_options(proof)
     proof.add_argument("--long-pause-seconds", type=float, default=2.5, metavar="SECONDS",
                        help="flag inter-word pauses at or above this length (default: 2.5)")
@@ -190,6 +201,10 @@ def build_parser() -> argparse.ArgumentParser:
                        help="confidence threshold for proofing summary (default: 0.75)")
     proof.add_argument("--daw", choices=["reaper", "audition", "protools"], default="reaper",
                        help="DAW marker export format (default: reaper)")
+    proof.add_argument("--include-low-confidence", action="store_true", default=False,
+                       help="include low-ASR-confidence guesses in pickup sheets and DAW markers")
+    proof.add_argument("--open", action="store_true", default=False,
+                       help="serve and open proof.html in your browser when done")
     proof.add_argument("--quiet", action="store_true", help="only print errors and the summary")
 
     batch = subparsers.add_parser(
@@ -227,6 +242,31 @@ def build_parser() -> argparse.ArgumentParser:
     watch.add_argument("--state", default=None, metavar="PATH",
                        help="path to watch state JSON file")
     _add_build_passthrough_options(watch)
+
+    ui = subparsers.add_parser(
+        "ui", help="launch the local browser Studio workbench for drag-and-drop builds and proofing"
+    )
+    ui.add_argument("--port", type=int, default=8780,
+                    help="local HTTP port (default: 8780; falls back to a free port if busy)")
+    ui.add_argument("--no-open", dest="open", action="store_false", default=True,
+                    help="do not automatically open the browser")
+    ui.add_argument("--work-dir", default=None,
+                    help="directory where Studio stores uploads and job outputs")
+
+    doctor = subparsers.add_parser(
+        "doctor", help="check Python, ffmpeg, GPU acceleration, optional extras, and epubcheck"
+    )
+    doctor.add_argument("--json", action="store_true", default=False,
+                        help="print diagnostics as JSON")
+
+    view = subparsers.add_parser(
+        "view", help="serve an existing proof.html report locally with HTTP Range audio seeking"
+    )
+    view.add_argument("html_path", help="path to proof.html")
+    view.add_argument("--port", type=int, default=0,
+                      help="local HTTP port (default: 0, auto-select a free port)")
+    view.add_argument("--no-open", dest="open", action="store_false", default=True,
+                      help="do not automatically open the browser")
     return parser
 
 
@@ -244,6 +284,12 @@ def main(argv: list[str] | None = None) -> int:
             return run_batch_cmd(args)
         if args.command == "watch":
             return run_watch_cmd(args)
+        if args.command == "ui":
+            return run_ui(args)
+        if args.command == "doctor":
+            return run_doctor(args)
+        if args.command == "view":
+            return run_view(args)
         return run_check(args)
     except ReadAlignError as exc:
         print(f"readalign: {exc}", file=sys.stderr)
@@ -307,6 +353,41 @@ def _read_highlight_css(path: str | None) -> str | None:
         raise InputError(f"cannot read --highlight-css file {path}: {exc}") from exc
     except UnicodeDecodeError as exc:
         raise InputError(f"--highlight-css file {path} is not valid UTF-8: {exc}") from exc
+
+
+def _default_output_path(epub_path: str, suffix: str) -> str:
+    stem = os.path.splitext(os.path.basename(epub_path))[0]
+    return os.path.join(os.getcwd(), f"{stem}{suffix}")
+
+
+def _resolve_epub_audio(args, *, command: str) -> tuple[str, str]:
+    epub_path = getattr(args, "epub", None)
+    audio_path = getattr(args, "audio", None)
+    for item in getattr(args, "inputs", None) or ():
+        if item.lower().endswith(".epub"):
+            if epub_path is not None:
+                raise InputError(f"multiple EPUB inputs given to {command}: {epub_path}, {item}")
+            epub_path = item
+        else:
+            if audio_path is not None:
+                raise InputError(
+                    f"multiple audio inputs given to {command}: {audio_path}, {item}"
+                )
+            audio_path = item
+    if not epub_path or not audio_path:
+        missing = []
+        if not epub_path:
+            missing.append("an EPUB")
+        if not audio_path:
+            missing.append("an audio input")
+        joined = " and ".join(missing)
+        raise InputError(
+            f"{command} requires {joined} (pass 'readalign {command} book.epub audiobook.m4b' "
+            f"or --epub/--audio)"
+        )
+    args.epub = epub_path
+    args.audio = audio_path
+    return epub_path, audio_path
 
 
 def _resolve_proof_report_path(out_path: str, option: str | None) -> str | None:
@@ -443,8 +524,14 @@ def run_build(args) -> int:
     chapter_map = _load_chapter_map(chapters_path)
     asr_backend = getattr(args, "asr_backend", "auto")
     batch_size = getattr(args, "batch_size", 1)
+    open_report = bool(getattr(args, "open", False))
     proof_report_opt = getattr(args, "proof_report", None)
+    if open_report and not proof_report_opt:
+        proof_report_opt = "auto"
 
+    epub_path, _ = _resolve_epub_audio(args, command="build")
+    if not args.out:
+        args.out = _default_output_path(epub_path, "-readalong.epub")
     out_path = os.path.abspath(args.out)
     if os.path.isdir(out_path):
         raise InputError(f"--out points at a directory: {out_path}")
@@ -673,23 +760,31 @@ def run_build(args) -> int:
             f"check {report_path} for where it slipped.",
             file=sys.stderr,
         )
-        return 3
-    if verification is not None and not verification["ok"]:
+        exit_code = 3
+    elif verification is not None and not verification["ok"]:
         print(
             "readalign: epubcheck reported problems with the output; the lines above are its "
             f"own. See the verify section of {report_path}.",
             file=sys.stderr,
         )
-        return 4
-    if not report["token_match_gate"]["passed"]:
+        exit_code = 4
+    elif not report["token_match_gate"]["passed"]:
         print(
             f"readalign: token match {report['coverage']['token_match_rate']:.1%} is below "
             f"--min-token-match {args.min_token_match:.1%}. The EPUB was still written; "
             f"inspect {report_path} for unmatched regions.",
             file=sys.stderr,
         )
-        return 5
-    return 0
+        exit_code = 5
+    else:
+        exit_code = 0
+
+    if open_report and proof_report_path is not None:
+        from .webui import serve_proof_report
+
+        extra_roots = tuple(sorted({os.path.dirname(os.path.abspath(s)) for s in sources}))
+        serve_proof_report(proof_report_path, extra_roots=extra_roots, open_browser=True)
+    return exit_code
 
 
 def _open_package(archive, path: str):
@@ -1060,6 +1155,8 @@ def run_patch(args) -> int:
     from .patch import patch_epub
 
     log = (lambda *_: None) if args.quiet else print
+    if not args.out:
+        args.out = _default_output_path(args.epub, "-patched.epub")
     highlight_css = _read_highlight_css(getattr(args, "highlight_css", None))
     summary = patch_epub(
         args.epub,
@@ -1105,6 +1202,9 @@ def run_proof(args) -> int:
         raise InputError("--min-confidence must be a finite fraction between 0 and 1")
     chapter_map = _load_chapter_map(getattr(args, "chapters", None))
 
+    epub_path, _ = _resolve_epub_audio(args, command="proof")
+    if not args.out_dir:
+        args.out_dir = _default_output_path(epub_path, "-proof")
     out_dir = os.path.abspath(args.out_dir)
     if os.path.isfile(out_dir):
         raise InputError(f"--out-dir points at an existing file: {out_dir}")
@@ -1158,7 +1258,13 @@ def run_proof(args) -> int:
             doc_hrefs=doc_hrefs,
             language=effective_language,
         )
-        bundle = write_proof_bundle(out_dir, analysis, report=report, daw=args.daw)
+        bundle = write_proof_bundle(
+            out_dir,
+            analysis,
+            report=report,
+            daw=args.daw,
+            include_low_confidence=bool(getattr(args, "include_low_confidence", False)),
+        )
     finally:
         shutil.rmtree(work_dir, ignore_errors=True)
 
@@ -1171,6 +1277,11 @@ def run_proof(args) -> int:
     )
     log(f"  html           {bundle['html']}")
     log(f"  markers        {bundle['markers']}")
+    if getattr(args, "open", False):
+        from .webui import serve_proof_report
+
+        extra_roots = tuple(sorted({os.path.dirname(os.path.abspath(s)) for s in sources}))
+        serve_proof_report(bundle["html"], extra_roots=extra_roots, open_browser=True)
     return 0
 
 
@@ -1274,6 +1385,46 @@ def run_watch_cmd(args) -> int:
         log=log,
     )
     return 0 if result["ok"] else 1
+
+
+def _validate_port(port: int) -> None:
+    if isinstance(port, bool) or not 0 <= port <= 65535:
+        raise InputError(f"--port must be between 0 and 65535 (got {port})")
+
+
+def run_ui(args) -> int:
+    from .webui import serve_studio
+
+    _validate_port(args.port)
+    serve_studio(
+        port=args.port,
+        open_browser=bool(getattr(args, "open", True)),
+        workspace_dir=args.work_dir,
+    )
+    return 0
+
+
+def run_doctor(args) -> int:
+    from .doctor import diagnose_environment, format_doctor_report
+
+    info = diagnose_environment()
+    if getattr(args, "json", False):
+        print(json.dumps(info, ensure_ascii=False, indent=2))
+    else:
+        print(format_doctor_report(info))
+    return 0 if info.get("ok") else 1
+
+
+def run_view(args) -> int:
+    from .webui import serve_proof_report
+
+    _validate_port(args.port)
+    serve_proof_report(
+        args.html_path,
+        port=args.port,
+        open_browser=bool(getattr(args, "open", True)),
+    )
+    return 0
 
 
 if __name__ == "__main__":  # pragma: no cover

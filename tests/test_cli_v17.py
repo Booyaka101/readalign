@@ -768,3 +768,186 @@ def test_unmatched_skip_doc_surfaces_in_build_and_proof_reports(tmp_path, monkey
     assert rc == 0
     proof_report = json.loads((proof_dir / "proof-report.json").read_text(encoding="utf-8"))
     assert any("typo-proof.xhtml" in w for w in proof_report["report"]["warnings"])
+
+
+def test_positional_build_both_orders_and_default_out(tmp_path, monkeypatch):
+    src_epub = build_epub(str(tmp_path / "mybook.epub"))
+    audio_file = tmp_path / "mybook.mp3"
+    audio_file.write_bytes(b"ID3" + b"\x00" * 64)
+    out_dir = tmp_path / "cwd"
+    out_dir.mkdir()
+    monkeypatch.chdir(out_dir)
+    _fake_audio_pipeline(monkeypatch, duration=60.0)
+
+    def fake_transcribe(tracks, **kwargs):
+        return _words_from_epub(src_epub), {
+            "device": "cpu",
+            "compute_type": "int8",
+            "model": kwargs["model_name"],
+            "backend": "faster-whisper",
+            "batch_size": 1,
+            "cached_tracks": 0,
+            "language": "en",
+            "seconds": 0.05,
+        }
+
+    monkeypatch.setattr(asr, "transcribe_tracks", fake_transcribe)
+
+    expected_out = out_dir / "mybook-readalong.epub"
+    for order in ([src_epub, str(audio_file)], [str(audio_file), src_epub]):
+        if expected_out.exists():
+            expected_out.unlink()
+        rc = cli.main(["build", *order, "--no-cache", "--no-sidecars", "--quiet"])
+        assert rc == 0
+        assert expected_out.is_file()
+
+    # Missing required input produces a crisp one-line InputError (exit 1, no traceback).
+    assert cli.main(["build", src_epub]) == 1
+    assert cli.main(["build", str(audio_file)]) == 1
+
+    # patch default --out -> <epub-stem>-patched.epub in cwd.
+    seen_patch: dict = {}
+
+    def fake_patch_epub(epub_path, audio_input, align_path, out_path, **kwargs):
+        seen_patch["out"] = out_path
+        return {"out": out_path, "matched_sentences": 1, "total_sentences": 1, "overlays": 1}
+
+    monkeypatch.setattr(patch, "patch_epub", fake_patch_epub)
+    rc = cli.main([
+        "patch", "--epub", src_epub, "--audio", str(audio_file),
+        "--align", str(tmp_path / "align.json"), "--quiet",
+    ])
+    assert rc == 0
+    assert seen_patch["out"] == str(out_dir / "mybook-patched.epub")
+
+
+def test_build_open_defaults_proof_report_and_serves(tmp_path, monkeypatch):
+    from readalign import webui
+
+    src_epub = build_epub(str(tmp_path / "openbook.epub"))
+    audio_file = tmp_path / "openbook.mp3"
+    audio_file.write_bytes(b"ID3" + b"\x00" * 64)
+    out_dir = tmp_path / "cwd"
+    out_dir.mkdir()
+    monkeypatch.chdir(out_dir)
+    _fake_audio_pipeline(monkeypatch, duration=60.0)
+
+    def fake_transcribe(tracks, **kwargs):
+        return _words_from_epub(src_epub), {
+            "device": "cpu",
+            "compute_type": "int8",
+            "model": kwargs["model_name"],
+            "backend": "faster-whisper",
+            "batch_size": 1,
+            "cached_tracks": 0,
+            "language": "en",
+            "seconds": 0.05,
+        }
+
+    served: dict = {}
+
+    def fake_serve(html_path, *, extra_roots=(), host="127.0.0.1", port=0, open_browser=True,
+                   **kwargs):
+        served["html_path"] = html_path
+        served["extra_roots"] = extra_roots
+        served["open_browser"] = open_browser
+        return "http://127.0.0.1:0/proof.html"
+
+    monkeypatch.setattr(asr, "transcribe_tracks", fake_transcribe)
+    monkeypatch.setattr(webui, "serve_proof_report", fake_serve)
+
+    rc = cli.main(["build", src_epub, str(audio_file), "--open", "--no-cache", "--no-sidecars",
+                   "--quiet"])
+    assert rc == 0
+    expected_html = out_dir / "openbook-readalong-proof.html"
+    assert expected_html.is_file()
+    assert served["html_path"] == str(expected_html)
+    assert served["open_browser"] is True
+
+
+def test_positional_proof_default_out_dir_and_include_low_confidence(tmp_path, monkeypatch):
+    src_epub = build_epub(str(tmp_path / "novel.epub"))
+    audio_file = tmp_path / "novel.mp3"
+    audio_file.write_bytes(b"ID3" + b"\x00" * 64)
+    out_dir = tmp_path / "cwd"
+    out_dir.mkdir()
+    monkeypatch.chdir(out_dir)
+    _fake_audio_pipeline(monkeypatch, duration=60.0)
+
+    def fake_transcribe(tracks, **kwargs):
+        return _words_from_epub(src_epub), {
+            "device": "cpu",
+            "compute_type": "int8",
+            "model": kwargs["model_name"],
+            "backend": "faster-whisper",
+            "batch_size": 1,
+            "cached_tracks": 0,
+            "language": "en",
+            "seconds": 0.05,
+        }
+
+    monkeypatch.setattr(asr, "transcribe_tracks", fake_transcribe)
+
+    captured_flags: list[bool] = []
+    real_write_bundle = proofing.write_proof_bundle
+
+    def spy_write_bundle(*args, **kwargs):
+        captured_flags.append(bool(kwargs.get("include_low_confidence", False)))
+        return real_write_bundle(*args, **kwargs)
+
+    monkeypatch.setattr(proofing, "write_proof_bundle", spy_write_bundle)
+
+    # Default positional proof writes to <epub-stem>-proof with include_low_confidence=False.
+    rc = cli.main(["proof", src_epub, str(audio_file), "--no-cache", "--quiet"])
+    assert rc == 0
+    default_proof_dir = out_dir / "novel-proof"
+    assert (default_proof_dir / "proof.html").is_file()
+    assert captured_flags == [False]
+
+    # Passing --include-low-confidence threads True to write_proof_bundle.
+    rc = cli.main([
+        "proof", str(audio_file), src_epub, "--include-low-confidence", "--no-cache", "--quiet",
+    ])
+    assert rc == 0
+    assert captured_flags == [False, True]
+
+    # ProofOptions also carries include_low_confidence cleanly.
+    opts = readalign.ProofOptions(
+        epub=src_epub, audio=str(audio_file), out_dir=str(default_proof_dir),
+        include_low_confidence=True,
+    )
+    assert opts.to_namespace().include_low_confidence is True
+
+
+def test_doctor_command_and_json(capsys):
+    rc = cli.main(["doctor"])
+    assert rc in (0, 1)
+    out = capsys.readouterr().out
+    assert "Python" in out
+    assert "ffmpeg" in out
+
+    rc_json = cli.main(["doctor", "--json"])
+    assert rc_json == rc
+    data = json.loads(capsys.readouterr().out)
+    assert "python" in data
+    assert "ffmpeg" in data
+    assert "accelerator" in data
+    assert "ok" in data
+
+
+def test_ui_and_view_help(capsys):
+    with pytest.raises(SystemExit) as ui_exc:
+        cli.main(["ui", "--help"])
+    assert ui_exc.value.code == 0
+    ui_help = capsys.readouterr().out
+    assert "--port" in ui_help
+    assert "--no-open" in ui_help
+    assert "--work-dir" in ui_help
+
+    with pytest.raises(SystemExit) as view_exc:
+        cli.main(["view", "--help"])
+    assert view_exc.value.code == 0
+    view_help = capsys.readouterr().out
+    assert "html_path" in view_help
+    assert "--port" in view_help
+    assert "--no-open" in view_help

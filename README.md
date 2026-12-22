@@ -7,9 +7,31 @@ supports EPUB 3 read-aloud.
 Everything runs on your machine. There is no account, no API key and no upload. The only network
 access is the one-time download of the speech model.
 
-```
-readalign build --audio audiobook/ --epub book.epub --out read-along.epub
-```
+## Easiest ways to start
+
+1. **Browser Studio workbench** (drag and drop your EPUB and audiobook, live environment badges,
+   presets, and built-in proof viewer):
+
+   ```
+   readalign ui
+   ```
+
+2. **One short command** (auto-detects the EPUB and audio in either order and writes
+   `<epub-stem>-readalong.epub` in the current directory):
+
+   ```
+   readalign build book.epub audiobook.m4b
+   ```
+
+3. **Check your setup** (verifies Python, ffmpeg/ffprobe, GPU acceleration, optional extras, and
+   epubcheck):
+
+   ```
+   readalign doctor
+   ```
+
+The explicit flag syntax (`readalign build --audio audiobook/ --epub book.epub --out read-along.epub`)
+remains supported everywhere.
 
 ## What it produces
 
@@ -214,10 +236,13 @@ take precedence over this gate when more than one check fails.
 ## Options
 
 ```
+[INPUT INPUT]            optional positional EPUB and audio input in either order
 --audio PATH             a file, a directory of numbered files, or a glob
 --epub PATH              the matching DRM-free EPUB (EPUB 2 is upgraded to EPUB 3 in memory)
---out PATH               the EPUB to write
+--out PATH               the EPUB to write (default: <epub-stem>-readalong.epub)
 --report PATH            JSON report path (default: readalign-report.json beside --out)
+--open                   serve and open the proof report in your browser when done
+                         (enables --proof-report if not set)
 --model NAME             ASR model name (default: large-v3-turbo)
 --language CODE          ISO code of the narration (default: detect)
 --asr-backend NAME       auto (default), faster-whisper, or mlx (Apple Silicon)
@@ -355,15 +380,28 @@ SMIL serialization. Word-level sidecars include karaoke timestamps in WebVTT and
 
 ### Subcommands and ecosystem integrations
 
+- **`readalign ui`**: launch the local Studio Web Workbench (`--port`, default `8780`; `--no-open`;
+  `--work-dir`) on `127.0.0.1` for drag-and-drop Build and Proof jobs, live doctor status badges,
+  presets, and Range-capable proof playback.
+- **`readalign doctor`**: check Python, `ffmpeg`/`ffprobe`, CUDA/MLX/CPU acceleration,
+  `faster-whisper`, optional extras, `epubcheck`, and the transcript cache (`--json` for scripts).
+- **`readalign view <proof.html>`**: serve an existing proof report over a Range-capable loopback
+  HTTP server (`--port`, default `0` for a free port; `--no-open`) so audio seeking works cleanly
+  in any browser.
 - **`readalign patch`**: rebuild overlays from an existing `align.json` without re-running ASR:
-  `readalign patch --epub book.epub --audio audio/ --align align.json --out patched.epub`
-  (accepts packaging flags including `--granularity`, `--audio-format`, `--highlight-color`,
-  `--highlight-css`, `--accessibility-metadata`, `--preset`, plus `--skip-doc`, `--language`, and
-  `--use-clip-times` when editing `clip_begin`/`clip_end` instead of `start`/`end`).
+  `readalign patch --epub book.epub --audio audio/ --align align.json` (`--out` defaults to
+  `<epub-stem>-patched.epub`; accepts packaging flags including `--granularity`, `--audio-format`,
+  `--highlight-color`, `--highlight-css`, `--accessibility-metadata`, `--preset`, plus `--skip-doc`,
+  `--language`, and `--use-clip-times` when editing `clip_begin`/`clip_end` instead of
+  `start`/`end`).
 - **`readalign proof`**: open the Editorial Studio Proofing & Read-Along Workbench (`proof.html`)
   alongside `proof-report.json`, `pickups.md`, `pickups.csv`, and DAW markers
-  (`--daw reaper|audition|protools`) in `--out-dir`. Features global token-stream diffing,
-  compound/hyphenation suppression, low-ASR-confidence tags, warm light/dark themes, a Read-Along
+  (`--daw reaper|audition|protools`) in `--out-dir` (defaults to `<epub-stem>-proof` with
+  positional shorthand `readalign proof book.epub audiobook.m4b`). Pass `--open` to serve and view
+  `proof.html` immediately, or `--include-low-confidence` to include low-ASR-confidence guesses in
+  pickup sheets and DAW markers (hidden from exports by default; always kept in
+  `proof-report.json` and toggleable in `proof.html`). Features global token-stream diffing,
+  compound/hyphenation suppression, heading pause suppression, warm light/dark themes, a Read-Along
   live view, clip/continuous playback transport, keyboard shortcuts, and client-side triage exports.
 - **`readalign batch`**: discover and build pairs from `--library`, `--ebooks` + `--audiobooks`,
   or `--manifest` into `--out` with `--resume`/`--no-resume`, `--fail-fast`, and `--summary`,
@@ -375,8 +413,8 @@ SMIL serialization. Word-level sidecars include karaoke timestamps in WebVTT and
   patterns are reported as warnings), pin chapters to audio tracks or time windows with
   `--chapters map.json`, and extract text from fixed-layout EPUBs.
 - **Python API**: import `BuildOptions`, `BuildResult`, `PatchOptions`, `ProofOptions`,
-  `build_book`, `check_book`, `patch_book`, `proof_book`, and `batch_build` directly from
-  `readalign`.
+  `build_book`, `check_book`, `patch_book`, `proof_book`, `batch_build`, `diagnose_environment`,
+  and `format_doctor_report` directly from `readalign`.
 - **Docker watch folder**: `Dockerfile` and `docker-compose.yml` run `readalign watch` against
   `/in`, `/out`, and `/cache`.
 - **Calibre plugin**: see `contrib/calibre-plugin/README.md` for installing the InterfaceAction

@@ -1185,6 +1185,7 @@ class StudioState:
             long_pause_seconds=opts["long_pause_seconds"],
             min_confidence=opts["min_confidence"],
             daw=opts["daw"],
+            include_low_confidence=bool(opts.get("include_low_confidence", False)),
         )
         err_writer = _DualLogWriter(lambda line: log(line))
         with contextlib.redirect_stderr(err_writer):

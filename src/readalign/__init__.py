@@ -10,6 +10,8 @@ from .api import (
     batch_build,
     build_book,
     check_book,
+    diagnose_environment,
+    format_doctor_report,
     patch_book,
     proof_book,
 )
@@ -23,6 +25,8 @@ __all__ = [
     "batch_build",
     "build_book",
     "check_book",
+    "diagnose_environment",
+    "format_doctor_report",
     "patch_book",
     "proof_book",
 ]
