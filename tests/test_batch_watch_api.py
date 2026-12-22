@@ -7,13 +7,14 @@ import importlib.util
 import json
 import os
 import pathlib
+import shutil
 import sys
 import time
 
 import pytest
 
 import readalign
-from readalign import api, batch, cli, watch
+from readalign import api, audio, batch, cli, watch
 from readalign.errors import InputError
 
 
@@ -435,3 +436,256 @@ def test_calibre_plugin_helpers_and_metadata(tmp_path):
     )
     assert code == 0
     assert "hello from worker" in output
+
+
+def test_manifest_malformed_and_empty_dict(tmp_path):
+    out = tmp_path / "out"
+
+    bad_json = tmp_path / "bad.json"
+    bad_json.write_text("{not valid json", encoding="utf-8")
+    with pytest.raises(InputError, match="failed to read JSON manifest"):
+        batch.discover_pairs(manifest_path=str(bad_json), out_dir=str(out))
+
+    bad_utf8_json = tmp_path / "bad_utf8.json"
+    bad_utf8_json.write_bytes(b"\xff\xfe{}")
+    with pytest.raises(InputError, match="failed to read JSON manifest"):
+        batch.discover_pairs(manifest_path=str(bad_utf8_json), out_dir=str(out))
+
+    bad_csv = tmp_path / "bad.csv"
+    bad_csv.write_bytes(b"epub,audio\n\xff\xfe.epub,a.mp3\n")
+    with pytest.raises(InputError, match="failed to read CSV manifest"):
+        batch.discover_pairs(manifest_path=str(bad_csv), out_dir=str(out))
+
+    for key in ("jobs", "books"):
+        empty_manifest = tmp_path / f"empty_{key}.json"
+        empty_manifest.write_text(json.dumps({key: []}), encoding="utf-8")
+        assert batch.discover_pairs(manifest_path=str(empty_manifest), out_dir=str(out)) == []
+
+    bad_jobs_type = tmp_path / "bad_type.json"
+    bad_jobs_type.write_text(json.dumps({"jobs": "nope"}), encoding="utf-8")
+    with pytest.raises(InputError, match="jobs"):
+        batch.discover_pairs(manifest_path=str(bad_jobs_type), out_dir=str(out))
+
+
+def test_watch_corrupt_state_resets_with_warning(tmp_path):
+    in_dir = tmp_path / "in"
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    _touch(str(in_dir / "book.epub"))
+    _touch(str(in_dir / "book.mp3"))
+
+    state_file = out_dir / watch.DEFAULT_STATE_NAME
+    for raw in (b"{broken", b"\xff\xfe", b"[]", b'{"version": 1, "processed": "bad"}'):
+        state_file.write_bytes(raw)
+        logs: list[str] = []
+        result = watch.run_watch(
+            str(in_dir),
+            str(out_dir),
+            settle_seconds=0.0,
+            once=True,
+            build_fn=lambda job: (_touch(job.out, b"ok"), 0)[1],
+            log=logs.append,
+        )
+        assert result["ok"] is True
+        assert result["processed"] == ["book"]
+        assert any("warning" in line.lower() for line in logs)
+
+
+def test_audio_extensions_reuse_audio_module_and_support_wav(tmp_path):
+    assert frozenset(audio.AUDIO_EXTENSIONS) == batch.SUPPORTED_AUDIO_EXTENSIONS
+
+    lib = tmp_path / "lib"
+    out = tmp_path / "out"
+    _touch(str(lib / "WavBook" / "wavbook.epub"))
+    _touch(str(lib / "WavBook" / "wavbook.wav"))
+    _touch(str(lib / "OggBook" / "oggbook.epub"))
+    _touch(str(lib / "OggBook" / "oggbook.ogg"))
+
+    jobs = batch.discover_pairs(library_dir=str(lib), out_dir=str(out))
+    assert [job.book_id for job in jobs] == ["oggbook", "wavbook"]
+    assert jobs[0].audio.endswith("oggbook.ogg")
+    assert jobs[1].audio.endswith("wavbook.wav")
+
+    watch_out = tmp_path / "watch_out"
+    res = watch.run_watch(
+        str(lib),
+        str(watch_out),
+        settle_seconds=0.0,
+        once=True,
+        build_fn=lambda job: (_touch(job.out, b"ok"), 0)[1],
+        log=None,
+    )
+    assert sorted(res["processed"]) == ["oggbook", "wavbook"]
+
+
+def test_watch_discovers_nested_author_book_and_skips_hidden(tmp_path):
+    in_dir = tmp_path / "in"
+    out_dir = tmp_path / "out"
+
+    _touch(str(in_dir / "Author Name" / "Nested Book" / "book.epub"))
+    _touch(str(in_dir / "Author Name" / "Nested Book" / "book.mp3"))
+    _touch(str(in_dir / "Author Name" / "Audio Sub" / "story.epub"))
+    _touch(str(in_dir / "Author Name" / "Audio Sub" / "audio" / "part1.wav"))
+    # Parent EPUB should not steal child book's audio.
+    _touch(str(in_dir / "Collection" / "index.epub"))
+    _touch(str(in_dir / "Collection" / "Child Book" / "child.epub"))
+    _touch(str(in_dir / "Collection" / "Child Book" / "child.mp3"))
+    # Hidden directory must be ignored completely.
+    _touch(str(in_dir / ".hidden" / "Secret" / "secret.epub"))
+    _touch(str(in_dir / ".hidden" / "Secret" / "secret.mp3"))
+
+    built: list[tuple[str, str]] = []
+
+    def fake_build(job: batch.BatchJob):
+        built.append((job.book_id, job.audio))
+        _touch(job.out, b"ok")
+        return 0
+
+    result = watch.run_watch(
+        str(in_dir), str(out_dir), settle_seconds=0.0, once=True, build_fn=fake_build, log=None
+    )
+    assert sorted(result["processed"]) == ["audio-sub", "child-book", "nested-book"]
+    assert "collection" not in result["processed"]
+    assert "secret" not in result["processed"]
+    assert result["ok"] is True
+
+
+def test_public_api_patch_proof_and_batch_build(tmp_path, monkeypatch):
+    from readalign import patch as patch_mod
+
+    css_file = tmp_path / "custom.css"
+    css_file.write_text(".-epub-media-overlay-active { background: #ff0; }", encoding="utf-8")
+    captured_patch = {}
+
+    def fake_patch_epub(epub, audio_in, align_in, out_in, **kwargs):
+        captured_patch["args"] = (epub, audio_in, align_in, out_in)
+        captured_patch["kwargs"] = kwargs
+        return {"out": out_in, "matched_sentences": 3, "total_sentences": 3, "overlays": 1}
+
+    monkeypatch.setattr(patch_mod, "patch_epub", fake_patch_epub)
+    patch_result = api.patch_book(
+        api.PatchOptions(
+            epub="in.epub",
+            audio="in.mp3",
+            align="align.json",
+            out="out.epub",
+            highlight_css=str(css_file),
+            granularity="word",
+            quiet=True,
+        )
+    )
+    assert patch_result["matched_sentences"] == 3
+    assert captured_patch["args"] == ("in.epub", "in.mp3", "align.json", "out.epub")
+    assert captured_patch["kwargs"]["highlight_css"] == css_file.read_text(encoding="utf-8")
+    assert captured_patch["kwargs"]["granularity"] == "word"
+
+    proof_dir = tmp_path / "proof_out"
+    captured_proof = {}
+
+    def fake_run_proof(args):
+        captured_proof["args"] = args
+        print("proofing complete")
+        proof_dir.mkdir(parents=True, exist_ok=True)
+        (proof_dir / "proof-report.json").write_text(
+            json.dumps({"analysis": {"summary": {"total_issues": 2}}}),
+            encoding="utf-8",
+        )
+        return 0
+
+    monkeypatch.setattr(cli, "run_proof", fake_run_proof)
+    proof_logs: list[str] = []
+    proof_result = api.proof_book(
+        api.ProofOptions(
+            epub="in.epub",
+            audio="in.mp3",
+            out_dir=str(proof_dir),
+            daw="audition",
+            long_pause_seconds=3.0,
+            min_confidence=0.8,
+        ),
+        log=proof_logs.append,
+    )
+    assert proof_result["ok"] is True
+    assert proof_result["exit_code"] == 0
+    assert proof_result["report"]["analysis"]["summary"]["total_issues"] == 2
+    assert proof_logs == ["proofing complete"]
+    assert captured_proof["args"].daw == "audition"
+    assert captured_proof["args"].long_pause_seconds == 3.0
+    assert captured_proof["args"].min_confidence == 0.8
+
+    lib = tmp_path / "batch_lib"
+    out_dir = tmp_path / "batch_out"
+    _touch(str(lib / "Alpha" / "alpha.epub"))
+    _touch(str(lib / "Alpha" / "alpha.wav"))
+
+    seen_models: list[str] = []
+
+    def fake_build_book(options, *, log=None):
+        seen_models.append(options.model)
+        _touch(options.out, b"epub")
+        return api.BuildResult(
+            exit_code=0, output=options.out, report_path=options.report or "", report={}, ok=True
+        )
+
+    monkeypatch.setattr(api, "build_book", fake_build_book)
+    summary = api.batch_build(library_dir=str(lib), out_dir=str(out_dir), model="small", log=None)
+    assert summary["succeeded"] == 1
+    assert seen_models == ["small"]
+    assert os.path.isfile(str(out_dir / "batch-summary.json"))
+
+    with pytest.raises(InputError, match="build_kwargs"):
+        api.batch_build(
+            library_dir=str(lib),
+            out_dir=str(out_dir),
+            build_fn=lambda job: 0,
+            model="small",
+        )
+
+
+def test_dockerfile_cuda_build_arg_documented():
+    repo_root = os.path.dirname(os.path.dirname(__file__))
+    dockerfile = pathlib.Path(repo_root, "Dockerfile").read_text(encoding="utf-8")
+    compose = pathlib.Path(repo_root, "docker-compose.yml").read_text(encoding="utf-8")
+
+    assert "ARG INSTALL_CUDA=0" in dockerfile
+    assert "nvidia-cublas-cu12" in dockerfile
+    assert "nvidia-cudnn-cu12" in dockerfile
+    assert "INSTALL_CUDA" in compose
+    assert compose.index("INSTALL_CUDA") < compose.index("deploy:")
+
+
+def test_calibre_plugin_staging_extensions_and_exit_codes(tmp_path):
+    plugin_action = _load_plugin_module(
+        "calibre_readalign_action_reg_test", os.path.join("contrib", "calibre-plugin", "action.py")
+    )
+
+    for ext in audio.AUDIO_EXTENSIONS:
+        assert f"*{ext}" in plugin_action.SUPPORTED_AUDIO_FILTER
+
+    epub = _touch(str(tmp_path / "lib" / "book.epub"))
+    audio_file = _touch(str(tmp_path / "book.wav"))
+    plugin_action.validate_inputs(epub, audio_file)
+
+    staging = plugin_action.create_staging_dir()
+    try:
+        assert os.path.isdir(staging)
+        assert not plugin_action.is_inside_directory(staging, str(tmp_path / "lib"))
+        assert plugin_action.is_inside_directory(epub, str(tmp_path / "lib"))
+        staged_out = plugin_action.default_output_path(epub, out_dir=staging)
+        assert plugin_action.is_inside_directory(staged_out, staging)
+        cmd = plugin_action.build_cli_command(epub, audio_file, staged_out, sidecars=False)
+        assert "--no-sidecars" in cmd
+
+        # Exit code 0 with output file is ok.
+        _touch(staged_out, b"epub")
+        assert plugin_action.classify_build_exit(0, staged_out)[0] == "ok"
+        # Exit codes 3 and 5 with output file are warnings, not discarded failures.
+        assert plugin_action.classify_build_exit(3, staged_out)[0] == "warning"
+        assert plugin_action.classify_build_exit(5, staged_out)[0] == "warning"
+        # Exit code 1 with output file is still an error.
+        assert plugin_action.classify_build_exit(1, staged_out)[0] == "error"
+        # Exit code 3 without an output file is an error.
+        missing = os.path.join(staging, "missing.epub")
+        assert plugin_action.classify_build_exit(3, missing)[0] == "error"
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)

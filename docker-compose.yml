@@ -1,6 +1,10 @@
 services:
   readalign:
-    build: .
+    build:
+      context: .
+      args:
+        # Set to 1 (or pass --build-arg INSTALL_CUDA=1) for NVIDIA GPU support:
+        INSTALL_CUDA: 0
     image: readalign:latest
     container_name: readalign-watch
     restart: unless-stopped
@@ -12,7 +16,8 @@ services:
       # Persistent Whisper model and transcript cache.
       - ./cache:/cache
     command: ["watch", "--in", "/in", "--out", "/out"]
-    # Uncomment for NVIDIA GPU acceleration (requires NVIDIA Container Toolkit):
+    # Uncomment for NVIDIA GPU acceleration (requires NVIDIA Container Toolkit
+    # and building with INSTALL_CUDA=1 above so CUDA runtime libraries are installed):
     # deploy:
     #   resources:
     #     reservations:
