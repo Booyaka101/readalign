@@ -1,8 +1,8 @@
-"""Interactive HTML proofing report, narrator pickup lists, and DAW marker exports.
+"""Interactive HTML proofing workbench, narrator pickup lists, and DAW marker exports.
 
 Everything here is read-only analysis over an existing alignment result and ASR transcript.
-Generated HTML is fully self-contained (zero CDN requests), supports light and dark color
-schemes, and escapes all untrusted book and transcript text.
+Generated HTML is fully self-contained (zero CDN requests), supports warm light and dark
+themes, and escapes all untrusted book and transcript text.
 """
 
 from __future__ import annotations
@@ -10,16 +10,18 @@ from __future__ import annotations
 import bisect
 import csv
 import difflib
+import hashlib
 import html
 import io
 import json
 import os
+import re
 from collections import Counter
 from itertools import pairwise
 from pathlib import Path
 from urllib.parse import quote, urlparse
 
-from .align import CONFIDENT, AlignmentResult, TimedSentence, _track_for
+from .align import CONFIDENT, AlignmentResult, TimedSentence, _track_for, align_tokens
 from .asr import Word
 from .audio import AudioTrack
 from .clock import format_clock
@@ -54,6 +56,20 @@ _KIND_LABELS = {
     "low_confidence": "Low Confidence",
     "unaligned": "Unaligned",
 }
+
+_KIND_MICRO_LABELS = {
+    "omission": "OMISSION",
+    "substitution": "SUBSTITUTION",
+    "insertion": "INSERTION",
+    "long_pause": "PAUSE",
+    "drift": "DRIFT",
+    "interpolated": "INTERPOLATED",
+    "low_confidence": "LOW CONF",
+    "unaligned": "UNALIGNED",
+}
+
+_PAUSE_MARKER_RE = re.compile(r"\[pause[^\]]*\]", re.IGNORECASE)
+_EXTRA_BEFORE_RE = re.compile(r"^\[extra before\]\s*", re.IGNORECASE)
 
 
 def _safe_audio_uri(
@@ -97,12 +113,24 @@ def _excerpt(text: str, limit: int = 80) -> str:
     return compact[: limit - 3].rstrip() + "..."
 
 
+def _json_for_script(payload: object) -> str:
+    """Serialize JSON safely for embedding inside an HTML ``<script>`` tag."""
+    return (
+        json.dumps(payload, ensure_ascii=False)
+        .replace("&", "\\u0026")
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+    )
+
+
 def _word_diff_html(book_text: str, spoken_text: str) -> str:
     """Render an escaped inline HTML diff using <del> for book words and <ins> for ASR words."""
     book_words = book_text.split()
     spoken_words = spoken_text.split()
     if not book_words and not spoken_words:
-        return '<span class="diff-empty">(no text)</span>'
+        return ""
     matcher = difflib.SequenceMatcher(None, book_words, spoken_words, autojunk=False)
     parts: list[str] = []
     for tag, b1, b2, a1, a2 in matcher.get_opcodes():
@@ -136,14 +164,6 @@ def _words_in_span(sorted_words: list[Word], starts: list[float], start: float, 
     return selected
 
 
-def _join_raw_span(raw_words: list[str], origins: list[int], tok_start: int, tok_end: int) -> str:
-    if tok_end <= tok_start or not origins:
-        return ""
-    first_orig = origins[tok_start]
-    last_orig = origins[tok_end - 1]
-    return " ".join(raw_words[first_orig : last_orig + 1])
-
-
 def _context_snippet(words: list[str], start: int, end: int, pad: int = 3) -> str:
     if not words:
         return ""
@@ -152,6 +172,10 @@ def _context_snippet(words: list[str], start: int, end: int, pad: int = 3) -> st
     prefix = "... " if left > 0 else ""
     suffix = " ..." if right < len(words) else ""
     return prefix + " ".join(words[left:right]) + suffix
+
+
+def _track_source_key(track: AudioTrack) -> str:
+    return os.path.normcase(os.path.normpath(track.source))
 
 
 def _make_issue(
@@ -165,10 +189,16 @@ def _make_issue(
     book_text: str,
     spoken_text: str,
     context: str,
+    sentence_text: str | None = None,
+    context_before: str | None = None,
+    context_after: str | None = None,
+    asr_confidence: float | None = None,
+    low_asr_confidence: bool = False,
 ) -> dict:
     b_time = max(0.0, book_time)
-    t_time = max(0.0, b_time - track.offset)
-    return {
+    src_offset = max(0.0, float(track.source_offset))
+    t_time = max(0.0, b_time - track.offset) + src_offset
+    item: dict = {
         "id": "",
         "kind": kind,
         "document": document,
@@ -177,11 +207,21 @@ def _make_issue(
         "audio_file": os.path.basename(track.source),
         "book_time": round(b_time, 3),
         "track_time": round(t_time, 3),
+        "source_offset": round(src_offset, 3),
         "duration": round(max(0.0, duration), 3),
         "book_text": _single_line(book_text),
         "spoken_text": _single_line(spoken_text),
         "context": _single_line(context),
+        "asr_confidence": round(asr_confidence, 4) if asr_confidence is not None else None,
+        "low_asr_confidence": bool(low_asr_confidence),
     }
+    if sentence_text is not None:
+        item["sentence_text"] = _single_line(sentence_text)
+    if context_before is not None:
+        item["context_before"] = _single_line(context_before)
+    if context_after is not None:
+        item["context_after"] = _single_line(context_after)
+    return item
 
 
 def _assign_issue_ids(issues: list[dict], prefix: str = "P") -> list[dict]:
@@ -191,78 +231,337 @@ def _assign_issue_ids(issues: list[dict], prefix: str = "P") -> list[dict]:
     return issues
 
 
-def _diff_sentence_issues(
-    entry: TimedSentence,
-    sent_words: list[Word],
-    doc_label: str,
-    track: AudioTrack,
-    *,
-    language: str | None = None,
+def _mean_probability(words: list[Word]) -> float | None:
+    if not words:
+        return None
+    return sum(float(word.probability) for word in words) / len(words)
+
+
+def _trim_compound_edges(
+    book_tokens: list[str],
+    asr_tokens: list[str],
+    b1: int,
+    b2: int,
+    a1: int,
+    a2: int,
+    max_span: int = 3,
+) -> tuple[int, int, int, int]:
+    """Strip compound/hyphenation spacing matches from both ends of a diff hunk."""
+    if b2 > b1 and a2 > a1 and "".join(book_tokens[b1:b2]) == "".join(asr_tokens[a1:a2]):
+        return b2, b2, a2, a2
+
+    def _find_edge_match(from_end: bool) -> tuple[int, int] | None:
+        b_rem = b2 - b1
+        a_rem = a2 - a1
+        for k in range(1, min(max_span, b_rem) + 1):
+            b_slice = book_tokens[b2 - k : b2] if from_end else book_tokens[b1 : b1 + k]
+            b_joined = "".join(b_slice)
+            for m in range(1, min(max_span, a_rem) + 1):
+                if k == 1 and m == 1:
+                    continue
+                a_slice = asr_tokens[a2 - m : a2] if from_end else asr_tokens[a1 : a1 + m]
+                if b_joined == "".join(a_slice):
+                    return k, m
+        return None
+
+    while b1 < b2 and a1 < a2:
+        match = _find_edge_match(from_end=False)
+        if match is None:
+            break
+        b1 += match[0]
+        a1 += match[1]
+    while b1 < b2 and a1 < a2:
+        match = _find_edge_match(from_end=True)
+        if match is None:
+            break
+        b2 -= match[0]
+        a2 -= match[1]
+    return b1, b2, a1, a2
+
+
+def _collect_readalong_sentences(
+    result: AlignmentResult,
+    tracks: list[AudioTrack],
+    doc_hrefs: dict[int, str] | None = None,
 ) -> list[dict]:
-    book_raw = entry.sentence.words
-    book_norm, book_origins = tokenize_words(book_raw, language=language)
-    asr_raw = [word.text for word in sent_words]
-    asr_norm, asr_origins = tokenize_words(asr_raw, language=language)
-    if not book_norm and not asr_norm:
+    """Collect sorted timed sentences for the Read-Along Preview workbench tab."""
+    if not result.timed or not tracks:
         return []
-
-    span_dur = max(0.0, entry.end - entry.start)
-    if entry.interpolated and not sent_words:
-        return [
-            _make_issue(
-                kind="omission",
-                document=doc_label,
-                sentence_id=entry.sentence.fragment_id,
-                track=track,
-                book_time=entry.start,
-                duration=span_dur,
-                book_text=entry.sentence.text,
-                spoken_text="",
-                context=entry.sentence.text,
-            )
-        ]
-
-    matcher = difflib.SequenceMatcher(None, book_norm, asr_norm, autojunk=False)
-    found: list[dict] = []
-    for tag, b1, b2, a1, a2 in matcher.get_opcodes():
-        if tag == "equal":
-            continue
-        book_piece = _join_raw_span(book_raw, book_origins, b1, b2)
-        spoken_piece = _join_raw_span(asr_raw, asr_origins, a1, a2)
-        if a2 > a1 and asr_origins:
-            w_first = sent_words[asr_origins[a1]]
-            w_last = sent_words[asr_origins[a2 - 1]]
-            issue_time = w_first.start
-            issue_dur = max(0.0, w_last.end - w_first.start)
-        elif book_norm:
-            frac_s = b1 / len(book_norm)
-            frac_e = b2 / len(book_norm)
-            issue_time = entry.start + span_dur * frac_s
-            issue_dur = span_dur * (frac_e - frac_s)
-        else:
-            issue_time = entry.start
-            issue_dur = span_dur
-
-        if b2 > b1 and book_origins:
-            ctx = _context_snippet(book_raw, book_origins[b1], book_origins[b2 - 1] + 1)
-        else:
-            ctx = entry.sentence.text
-
-        kind = {"delete": "omission", "insert": "insertion", "replace": "substitution"}[tag]
-        found.append(
-            _make_issue(
-                kind=kind,
-                document=doc_label,
-                sentence_id=entry.sentence.fragment_id,
-                track=track,
-                book_time=issue_time,
-                duration=issue_dur,
-                book_text=book_piece,
-                spoken_text=spoken_piece,
-                context=ctx,
-            )
+    ordered_tracks = sorted(tracks, key=lambda item: (item.offset, item.index))
+    track_by_index = {track.index: track for track in ordered_tracks}
+    timed_sorted = sorted(
+        result.timed,
+        key=lambda item: (item.start, item.end, item.sentence.doc_index, item.sentence.index),
+    )
+    rows: list[dict] = []
+    for entry in timed_sorted:
+        track = track_by_index.get(entry.track_index) or _track_for(ordered_tracks, entry.start)
+        b_time = max(0.0, entry.start)
+        t_time = max(0.0, b_time - track.offset) + max(0.0, float(track.source_offset))
+        doc = (
+            doc_hrefs[entry.sentence.doc_index]
+            if doc_hrefs and entry.sentence.doc_index in doc_hrefs
+            else f"doc-{entry.sentence.doc_index}"
         )
-    return found
+        rows.append(
+            {
+                "id": entry.sentence.fragment_id,
+                "document": doc,
+                "doc_index": entry.sentence.doc_index,
+                "text": _single_line(entry.sentence.text),
+                "track_index": track.index,
+                "audio_file": os.path.basename(track.source),
+                "book_time": round(b_time, 3),
+                "track_time": round(t_time, 3),
+                "duration": round(max(0.0, entry.end - entry.start), 3),
+                "confidence": round(entry.confidence, 4),
+                "interpolated": bool(entry.interpolated),
+                "drift": round(entry.drift, 3),
+            }
+        )
+    return rows
+
+
+def _sentence_book_runs(book_sent_idx: list[int], b1: int, b2: int) -> list[tuple[int, int, int]]:
+    """Split a book token range into contiguous ``(sent_idx, sb1, sb2)`` slices."""
+    runs: list[tuple[int, int, int]] = []
+    cursor = b1
+    while cursor < b2:
+        owner = book_sent_idx[cursor]
+        end = cursor + 1
+        while end < b2 and book_sent_idx[end] == owner:
+            end += 1
+        runs.append((owner, cursor, end))
+        cursor = end
+    return runs
+
+
+def _assign_asr_to_runs(
+    runs: list[tuple[int, int, int]],
+    timed_sorted: list[TimedSentence],
+    narr_asr_words: list[Word],
+    asr_word_idx: list[int],
+    a1: int,
+    a2: int,
+) -> list[tuple[int, int]]:
+    """Assign ASR token sub-ranges monotonically across sentences spanned by one hunk."""
+    if len(runs) == 1:
+        return [(a1, a2)]
+    buckets: list[list[int]] = [[] for _ in runs]
+    min_run = 0
+    for a_pos in range(a1, a2):
+        word = narr_asr_words[asr_word_idx[a_pos]]
+        mid = (word.start + word.end) * 0.5
+        best_run = min_run
+        best_dist = float("inf")
+        for r_idx in range(min_run, len(runs)):
+            entry = timed_sorted[runs[r_idx][0]]
+            if entry.start <= mid <= entry.end:
+                dist = 0.0
+            else:
+                dist = min(abs(mid - entry.start), abs(mid - entry.end))
+            if dist < best_dist:
+                best_dist = dist
+                best_run = r_idx
+        buckets[best_run].append(a_pos)
+        min_run = best_run
+    return [(b[0], b[-1] + 1) if b else (a1, a1) for b in buckets]
+
+
+def _emit_single_sentence_issue(
+    *,
+    sent_idx: int,
+    sb1: int,
+    sb2: int,
+    sa1: int,
+    sa2: int,
+    timed_sorted: list[TimedSentence],
+    sent_tok_spans: list[tuple[int, int]],
+    book_tokens: list[str],
+    book_word_idx: list[int],
+    asr_tokens: list[str],
+    asr_word_idx: list[int],
+    narr_asr_words: list[Word],
+    ordered_tracks: list[AudioTrack],
+    track_by_index: dict[int, AudioTrack],
+    doc_name,
+    min_confidence: float,
+) -> dict | None:
+    """Build one omission, insertion, or substitution issue for a single sentence."""
+    sb1, sb2, sa1, sa2 = _trim_compound_edges(book_tokens, asr_tokens, sb1, sb2, sa1, sa2)
+    if sb1 == sb2 and sa1 == sa2:
+        return None
+
+    entry = timed_sorted[sent_idx]
+    s_words = entry.sentence.words
+    s_tok_start, s_tok_end = sent_tok_spans[sent_idx]
+    s_tok_len = max(1, s_tok_end - s_tok_start)
+    span_dur = max(0.0, entry.end - entry.start)
+
+    issue_asr_words: list[Word] = []
+    spoken_piece = ""
+    if sa2 > sa1:
+        w_first_idx = asr_word_idx[sa1]
+        w_last_idx = asr_word_idx[sa2 - 1]
+        issue_asr_words = narr_asr_words[w_first_idx : w_last_idx + 1]
+        spoken_piece = " ".join(word.text for word in issue_asr_words)
+
+    if sb2 > sb1:
+        w_start = book_word_idx[sb1]
+        w_end = book_word_idx[sb2 - 1] + 1
+        book_piece = " ".join(s_words[w_start:w_end])
+        ctx_before = " ".join(s_words[:w_start])
+        ctx_after = " ".join(s_words[w_end:])
+        ctx = _context_snippet(s_words, w_start, w_end)
+    else:
+        book_piece = ""
+        ctx_before = ""
+        ctx_after = entry.sentence.text
+        ctx = entry.sentence.text
+
+    if issue_asr_words:
+        issue_time = issue_asr_words[0].start
+        issue_dur = max(0.0, issue_asr_words[-1].end - issue_asr_words[0].start)
+        track = _track_for(ordered_tracks, issue_time)
+    else:
+        frac_s = (sb1 - s_tok_start) / s_tok_len
+        frac_e = (sb2 - s_tok_start) / s_tok_len
+        issue_time = entry.start + span_dur * frac_s
+        issue_dur = span_dur * (frac_e - frac_s)
+        track = track_by_index.get(entry.track_index) or _track_for(ordered_tracks, issue_time)
+
+    if sb2 > sb1 and sa2 > sa1:
+        kind = "substitution"
+    elif sb2 > sb1:
+        kind = "omission"
+    else:
+        kind = "insertion"
+
+    asr_conf = _mean_probability(issue_asr_words) if issue_asr_words else None
+    low_asr = asr_conf is not None and asr_conf < min_confidence
+
+    return _make_issue(
+        kind=kind,
+        document=doc_name(entry.sentence),
+        sentence_id=entry.sentence.fragment_id,
+        track=track,
+        book_time=issue_time,
+        duration=issue_dur,
+        book_text=book_piece,
+        spoken_text=spoken_piece,
+        context=ctx,
+        sentence_text=entry.sentence.text,
+        context_before=ctx_before,
+        context_after=ctx_after,
+        asr_confidence=asr_conf,
+        low_asr_confidence=low_asr,
+    )
+
+
+def _emit_insertion_issue(
+    *,
+    b_pos: int,
+    a1: int,
+    a2: int,
+    timed_sorted: list[TimedSentence],
+    book_sent_idx: list[int],
+    book_word_idx: list[int],
+    asr_word_idx: list[int],
+    narr_asr_words: list[Word],
+    ordered_tracks: list[AudioTrack],
+    doc_name,
+    min_confidence: float,
+) -> dict:
+    """Attach a pure insertion hunk to its owning sentence with inline word context."""
+    w_first_idx = asr_word_idx[a1]
+    w_last_idx = asr_word_idx[a2 - 1]
+    issue_asr_words = narr_asr_words[w_first_idx : w_last_idx + 1]
+    first_w, last_w = issue_asr_words[0], issue_asr_words[-1]
+    spoken_piece = " ".join(word.text for word in issue_asr_words)
+    mid = (first_w.start + first_w.end) * 0.5
+
+    if not book_sent_idx or b_pos <= 0:
+        owner_idx = 0
+        entry = timed_sorted[owner_idx]
+        ctx_before = ""
+        ctx_after = entry.sentence.text
+    elif b_pos >= len(book_sent_idx):
+        owner_idx = len(timed_sorted) - 1
+        entry = timed_sorted[owner_idx]
+        ctx_before = entry.sentence.text
+        ctx_after = ""
+    elif book_sent_idx[b_pos - 1] == book_sent_idx[b_pos]:
+        owner_idx = book_sent_idx[b_pos]
+        entry = timed_sorted[owner_idx]
+        split_at = book_word_idx[b_pos]
+        ctx_before = " ".join(entry.sentence.words[:split_at])
+        ctx_after = " ".join(entry.sentence.words[split_at:])
+    else:
+        prev_idx = book_sent_idx[b_pos - 1]
+        next_idx = book_sent_idx[b_pos]
+        prev_entry = timed_sorted[prev_idx]
+        next_entry = timed_sorted[next_idx]
+        if prev_entry.start <= mid <= prev_entry.end and mid < next_entry.start:
+            owner_idx = prev_idx
+            entry = prev_entry
+            ctx_before = entry.sentence.text
+            ctx_after = ""
+        else:
+            owner_idx = next_idx
+            entry = next_entry
+            ctx_before = ""
+            ctx_after = entry.sentence.text
+
+    track = _track_for(ordered_tracks, first_w.start)
+    asr_conf = _mean_probability(issue_asr_words)
+    low_asr = asr_conf is not None and asr_conf < min_confidence
+    return _make_issue(
+        kind="insertion",
+        document=doc_name(entry.sentence),
+        sentence_id=entry.sentence.fragment_id,
+        track=track,
+        book_time=first_w.start,
+        duration=max(0.0, last_w.end - first_w.start),
+        book_text="",
+        spoken_text=spoken_piece,
+        context=entry.sentence.text,
+        sentence_text=entry.sentence.text,
+        context_before=ctx_before,
+        context_after=ctx_after,
+        asr_confidence=asr_conf,
+        low_asr_confidence=low_asr,
+    )
+
+
+def _map_asr_word_sentences(
+    narr_asr_words: list[Word],
+    pairs: list[tuple[int, int]],
+    book_sent_idx: list[int],
+    asr_word_idx: list[int],
+    timed_sorted: list[TimedSentence],
+) -> list[int]:
+    """Resolve each narrated ASR word to its owning sentence index."""
+    owners: list[int | None] = [None] * len(narr_asr_words)
+    for b_idx, a_idx in pairs:
+        w_idx = asr_word_idx[a_idx]
+        if owners[w_idx] is None:
+            owners[w_idx] = book_sent_idx[b_idx]
+
+    sent_starts = [item.start for item in timed_sorted]
+    last_known: int | None = None
+    for idx, word in enumerate(narr_asr_words):
+        if owners[idx] is not None:
+            last_known = owners[idx]
+            continue
+        mid = (word.start + word.end) * 0.5
+        pos = bisect.bisect_right(sent_starts, mid) - 1
+        if 0 <= pos < len(timed_sorted) and timed_sorted[pos].start <= mid <= timed_sorted[pos].end:
+            owners[idx] = pos
+        elif last_known is not None:
+            owners[idx] = last_known
+        else:
+            owners[idx] = max(0, min(pos + 1, len(timed_sorted) - 1))
+    return [owner if owner is not None else 0 for owner in owners]
 
 
 def analyze_narration(
@@ -278,7 +577,9 @@ def analyze_narration(
 ) -> dict:
     """Compare aligned sentences and ASR words to classify narration discrepancies.
 
-    Detects omissions, insertions, substitutions, and long pauses inside the narrated span.
+    Aligns the narrated book and ASR token streams globally to avoid sentence-boundary
+    bucketing artifacts, suppresses compound/hyphenation spacing noise, tracks ASR word
+    confidence against ``min_confidence``, and skips cross-file and cross-chapter pauses.
     """
     ordered_tracks = sorted(tracks, key=lambda item: (item.offset, item.index))
     track_by_index = {track.index: track for track in ordered_tracks}
@@ -304,6 +605,7 @@ def analyze_narration(
                 "insertion": 0,
                 "substitution": 0,
                 "long_pause": 0,
+                "low_asr_confidence": 0,
                 "sentences_checked": 0,
                 "skipped_sentences": len(result.skipped),
                 "long_pause_seconds": long_pause_seconds,
@@ -311,31 +613,37 @@ def analyze_narration(
             },
             "issues": [],
             "tracks": track_payload,
+            "sentences": [],
         }
 
-    timed_sorted = sorted(result.timed, key=lambda item: (item.start, item.end))
+    timed_sorted = sorted(
+        result.timed,
+        key=lambda item: (item.start, item.end, item.sentence.doc_index, item.sentence.index),
+    )
     narr_start = timed_sorted[0].start
     narr_end = max(item.end for item in timed_sorted)
     sorted_words = sorted(asr_words, key=lambda item: (item.start, item.end))
-    word_mids = [(word.start + word.end) * 0.5 for word in sorted_words]
+    narr_asr_words = [
+        word
+        for word in sorted_words
+        if narr_start - 0.001 <= (word.start + word.end) * 0.5 <= narr_end + 0.001
+    ]
 
-    # Bucket ASR words inside the narrated range to their owning sentence or inter-sentence gap.
-    sent_words_map: list[list[Word]] = [[] for _ in timed_sorted]
-    gap_words_map: dict[int, list[Word]] = {}
-    narrated_words: list[tuple[Word, int]] = []
-    sent_starts = [item.start for item in timed_sorted]
+    book_tokens: list[str] = []
+    book_sent_idx: list[int] = []
+    book_word_idx: list[int] = []
+    sent_tok_spans: list[tuple[int, int]] = []
+    for sent_idx, entry in enumerate(timed_sorted):
+        tok_start = len(book_tokens)
+        s_norm, s_orig = tokenize_words(entry.sentence.words, language=language)
+        book_tokens.extend(s_norm)
+        book_sent_idx.extend([sent_idx] * len(s_norm))
+        book_word_idx.extend(s_orig)
+        sent_tok_spans.append((tok_start, len(book_tokens)))
 
-    for word, mid in zip(sorted_words, word_mids, strict=True):
-        if mid < narr_start - 0.001 or mid > narr_end + 0.001:
-            continue
-        pos = bisect.bisect_right(sent_starts, mid) - 1
-        if pos >= 0 and timed_sorted[pos].start - 0.001 <= mid <= timed_sorted[pos].end + 0.001:
-            sent_words_map[pos].append(word)
-            narrated_words.append((word, pos))
-        else:
-            gap_owner = max(0, min(pos + 1, len(timed_sorted) - 1))
-            gap_words_map.setdefault(gap_owner, []).append(word)
-            narrated_words.append((word, gap_owner))
+    asr_raw = [word.text for word in narr_asr_words]
+    asr_tokens, asr_word_idx = tokenize_words(asr_raw, language=language)
+    pairs, _ = align_tokens(book_tokens, asr_tokens)
 
     def doc_name(sentence: Sentence) -> str:
         if doc_hrefs and sentence.doc_index in doc_hrefs:
@@ -343,58 +651,101 @@ def analyze_narration(
         return f"doc-{sentence.doc_index}"
 
     issues: list[dict] = []
-    for idx, entry in enumerate(timed_sorted):
-        track = track_by_index.get(entry.track_index) or _track_for(
-            ordered_tracks, entry.start
-        )
-        issues.extend(
-            _diff_sentence_issues(
-                entry, sent_words_map[idx], doc_name(entry.sentence), track, language=language
+    b_cur = 0
+    a_cur = 0
+    for b_match, a_match in (*pairs, (len(book_tokens), len(asr_tokens))):
+        if b_match > b_cur or a_match > a_cur:
+            b1, b2, a1, a2 = _trim_compound_edges(
+                book_tokens, asr_tokens, b_cur, b_match, a_cur, a_match
             )
-        )
+            if b1 == b2 and a2 > a1:
+                issues.append(
+                    _emit_insertion_issue(
+                        b_pos=b1,
+                        a1=a1,
+                        a2=a2,
+                        timed_sorted=timed_sorted,
+                        book_sent_idx=book_sent_idx,
+                        book_word_idx=book_word_idx,
+                        asr_word_idx=asr_word_idx,
+                        narr_asr_words=narr_asr_words,
+                        ordered_tracks=ordered_tracks,
+                        doc_name=doc_name,
+                        min_confidence=min_confidence,
+                    )
+                )
+            elif b2 > b1:
+                runs = _sentence_book_runs(book_sent_idx, b1, b2)
+                asr_slices = (
+                    _assign_asr_to_runs(runs, timed_sorted, narr_asr_words, asr_word_idx, a1, a2)
+                    if a2 > a1
+                    else [(a1, a1)] * len(runs)
+                )
+                for (sent_idx, sb1, sb2), (sa1, sa2) in zip(runs, asr_slices, strict=True):
+                    issue = _emit_single_sentence_issue(
+                        sent_idx=sent_idx,
+                        sb1=sb1,
+                        sb2=sb2,
+                        sa1=sa1,
+                        sa2=sa2,
+                        timed_sorted=timed_sorted,
+                        sent_tok_spans=sent_tok_spans,
+                        book_tokens=book_tokens,
+                        book_word_idx=book_word_idx,
+                        asr_tokens=asr_tokens,
+                        asr_word_idx=asr_word_idx,
+                        narr_asr_words=narr_asr_words,
+                        ordered_tracks=ordered_tracks,
+                        track_by_index=track_by_index,
+                        doc_name=doc_name,
+                        min_confidence=min_confidence,
+                    )
+                    if issue is not None:
+                        issues.append(issue)
+        b_cur = b_match + 1
+        a_cur = a_match + 1
 
-    for idx, extras in gap_words_map.items():
-        if not extras:
+    word_owners = _map_asr_word_sentences(
+        narr_asr_words, pairs, book_sent_idx, asr_word_idx, timed_sorted
+    )
+    for idx, (prev_w, next_w) in enumerate(pairwise(narr_asr_words)):
+        gap = next_w.start - prev_w.end
+        if gap < long_pause_seconds:
             continue
-        entry = timed_sorted[idx]
-        first_w, last_w = extras[0], extras[-1]
-        track = _track_for(ordered_tracks, first_w.start)
-        spoken_piece = " ".join(word.text for word in extras)
+        prev_owner = timed_sorted[word_owners[idx]]
+        next_owner = timed_sorted[word_owners[idx + 1]]
+        if prev_owner.sentence.doc_index != next_owner.sentence.doc_index:
+            continue
+        prev_track = _track_for(ordered_tracks, prev_w.end)
+        next_track = _track_for(ordered_tracks, next_w.start)
+        if _track_source_key(prev_track) != _track_source_key(next_track):
+            continue
+        win_start = max(0, idx - 7)
+        win_end = min(len(narr_asr_words), idx + 9)
+        before_words = " ".join(w.text for w in narr_asr_words[win_start : idx + 1])
+        after_words = " ".join(w.text for w in narr_asr_words[idx + 1 : win_end])
+        ctx_before = ("... " if win_start > 0 else "") + before_words
+        ctx_after = after_words + (" ..." if win_end < len(narr_asr_words) else "")
         issues.append(
             _make_issue(
-                kind="insertion",
-                document=doc_name(entry.sentence),
-                sentence_id=entry.sentence.fragment_id,
-                track=track,
-                book_time=first_w.start,
-                duration=max(0.0, last_w.end - first_w.start),
+                kind="long_pause",
+                document=doc_name(prev_owner.sentence),
+                sentence_id=prev_owner.sentence.fragment_id,
+                track=prev_track,
+                book_time=prev_w.end,
+                duration=gap,
                 book_text="",
-                spoken_text=spoken_piece,
-                context=f"[extra before] {entry.sentence.text}",
+                spoken_text="",
+                context=f"{ctx_before} [pause {gap:.2f}s] {ctx_after}",
+                sentence_text=prev_owner.sentence.text,
+                context_before=ctx_before,
+                context_after=ctx_after,
             )
         )
-
-    for (prev_w, prev_idx), (next_w, _) in pairwise(narrated_words):
-        gap = next_w.start - prev_w.end
-        if gap >= long_pause_seconds:
-            owner = timed_sorted[prev_idx]
-            track = _track_for(ordered_tracks, prev_w.end)
-            issues.append(
-                _make_issue(
-                    kind="long_pause",
-                    document=doc_name(owner.sentence),
-                    sentence_id=owner.sentence.fragment_id,
-                    track=track,
-                    book_time=prev_w.end,
-                    duration=gap,
-                    book_text="",
-                    spoken_text="",
-                    context=f"...{prev_w.text} [pause {gap:.2f}s] {next_w.text}...",
-                )
-            )
 
     _assign_issue_ids(issues, prefix="P")
     counts = Counter(issue["kind"] for issue in issues)
+    low_asr_count = sum(1 for issue in issues if issue.get("low_asr_confidence"))
     return {
         "version": 1,
         "summary": {
@@ -403,6 +754,7 @@ def analyze_narration(
             "insertion": counts.get("insertion", 0),
             "substitution": counts.get("substitution", 0),
             "long_pause": counts.get("long_pause", 0),
+            "low_asr_confidence": low_asr_count,
             "sentences_checked": len(timed_sorted),
             "skipped_sentences": len(result.skipped),
             "long_pause_seconds": long_pause_seconds,
@@ -410,13 +762,32 @@ def analyze_narration(
         },
         "issues": issues,
         "tracks": track_payload,
+        "sentences": _collect_readalong_sentences(result, ordered_tracks, doc_hrefs),
     }
+
+
+def _format_asr_conf_label(issue: dict) -> str:
+    conf = issue.get("asr_confidence")
+    low = bool(issue.get("low_asr_confidence"))
+    if conf is None and not low:
+        return ""
+    pct = f"{float(conf):.0%}" if conf is not None else ""
+    if low:
+        return f"{pct} (Low ASR conf.)".strip()
+    return pct
 
 
 def export_pickups_markdown(analysis: dict) -> str:
     """Format narrator pickup issues as a readable Markdown table."""
     summary = analysis.get("summary", {})
     issues = analysis.get("issues", [])
+    low_asr_count = int(
+        summary.get(
+            "low_asr_confidence",
+            sum(1 for issue in issues if issue.get("low_asr_confidence")),
+        )
+        or 0
+    )
     lines = [
         "# Audiobook Pickup List",
         "",
@@ -425,6 +796,7 @@ def export_pickups_markdown(analysis: dict) -> str:
         f"- Substitutions: {summary.get('substitution', 0)}",
         f"- Insertions: {summary.get('insertion', 0)}",
         f"- Long pauses: {summary.get('long_pause', 0)}",
+        f"- Low ASR confidence: {low_asr_count}",
         "",
     ]
     if not issues:
@@ -433,15 +805,17 @@ def export_pickups_markdown(analysis: dict) -> str:
 
     lines.extend(
         [
-            "| ID | Kind | Audio | Track Time | Book Time | Duration | Location | Book | Spoken |",
-            "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+            "| ID | Kind | Audio | Track Time | Book Time | Duration | Location "
+            "| Book | Spoken | ASR Conf |",
+            "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
         ]
     )
     for issue in issues:
         location = f"{issue.get('document', '')}#{issue.get('sentence_id', '')}"
+        asr_label = _format_asr_conf_label(issue)
         lines.append(
-            "| {id} | {kind} | {audio} | {tt} | {bt} | {dur:.2f}s | {loc} | {book} | {spoken} |"
-            .format(
+            "| {id} | {kind} | {audio} | {tt} | {bt} | {dur:.2f}s | {loc} "
+            "| {book} | {spoken} | {asr} |".format(
                 id=_single_line(issue.get("id", "")).replace("|", "\\|"),
                 kind=_single_line(issue.get("kind", "")).replace("|", "\\|"),
                 audio=_single_line(issue.get("audio_file", "")).replace("|", "\\|"),
@@ -451,6 +825,7 @@ def export_pickups_markdown(analysis: dict) -> str:
                 loc=_single_line(location).replace("|", "\\|"),
                 book=_single_line(issue.get("book_text", "")).replace("|", "\\|"),
                 spoken=_single_line(issue.get("spoken_text", "")).replace("|", "\\|"),
+                asr=_single_line(asr_label).replace("|", "\\|"),
             )
         )
     return "\n".join(lines) + "\n"
@@ -473,10 +848,21 @@ def export_pickups_csv(analysis: dict) -> str:
         "book_text",
         "spoken_text",
         "context",
+        "asr_confidence",
+        "low_asr_confidence",
     ]
     writer.writerow(fields)
     for issue in analysis.get("issues", []):
-        writer.writerow([issue.get(field, "") for field in fields])
+        row = []
+        for field in fields:
+            if field == "asr_confidence":
+                val = issue.get("asr_confidence")
+                row.append("" if val is None else f"{float(val):.4f}")
+            elif field == "low_asr_confidence":
+                row.append("Low ASR conf." if issue.get("low_asr_confidence") else "")
+            else:
+                row.append(issue.get(field, ""))
+        writer.writerow(row)
     return buffer.getvalue()
 
 
@@ -506,11 +892,17 @@ def _marker_description(issue: dict) -> str:
         parts.append(f"book: {_excerpt(issue['book_text'], 60)}")
     if issue.get("spoken_text"):
         parts.append(f"asr: {_excerpt(issue['spoken_text'], 60)}")
+    if issue.get("low_asr_confidence"):
+        parts.append("Low ASR conf.")
     return " | ".join(part for part in parts if part)
 
 
 def export_daw_markers(analysis: dict, *, daw: str = "reaper") -> str:
-    """Export pickup issues as Reaper CSV, Adobe Audition TSV, or Pro Tools marker text."""
+    """Export pickup issues as Reaper CSV, Adobe Audition TSV, or Pro Tools marker text.
+
+    Marker start/end positions use ``book_time`` for full-book DAW timelines, while marker
+    comments include the per-file ``track_time`` (including ``source_offset`` on split tracks).
+    """
     key = _normalize_daw(daw)
     issues = analysis.get("issues", [])
 
@@ -615,6 +1007,7 @@ def _collect_report_issues(
             book_text=entry.sentence.text,
             spoken_text=spoken,
             context=entry.sentence.text,
+            sentence_text=entry.sentence.text,
         )
         item["flags"] = flags
         item["drift"] = round(entry.drift, 3)
@@ -647,225 +1040,1785 @@ def _collect_report_issues(
 
 _CSS = """
 :root {
-  --bg: #f8fafc;
+  --bg: #faf9f5;
   --surface: #ffffff;
-  --border: #e2e8f0;
-  --text: #0f172a;
-  --muted: #475569;
-  --accent: #2563eb;
-  --del-bg: #fee2e2;
-  --del-fg: #991b1b;
-  --ins-bg: #dcfce7;
-  --ins-fg: #166534;
-  --badge-bg: #e2e8f0;
-  --badge-fg: #1e293b;
+  --surface-subtle: #f3f1ea;
+  --border: #e5e2dc;
+  --border-strong: #d2cec4;
+  --ink: #1c1917;
+  --ink-2: #57534e;
+  --ink-3: #78716c;
+  --accent: #b45338;
+  --accent-soft: #f6e7e2;
+  --accent-ink: #7c2d12;
+  --crimson: #a63429;
+  --crimson-soft: #fae8e6;
+  --crimson-ink: #7a2119;
+  --forest: #2f6f4e;
+  --forest-soft: #e6f2eb;
+  --forest-ink: #1d4a33;
+  --ochre: #9a6700;
+  --ochre-soft: #f7eed6;
+  --ochre-ink: #6e4800;
+  --pause: #5b6470;
+  --pause-soft: #eceef1;
+  --pause-ink: #374151;
+  --font-ui: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --font-prose: ui-serif, Georgia, "Iowan Old Style", Cambria, serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 }
 @media (prefers-color-scheme: dark) {
-  :root {
-    --bg: #0f172a;
-    --surface: #1e293b;
-    --border: #334155;
-    --text: #f1f5f9;
-    --muted: #94a3b8;
-    --accent: #60a5fa;
-    --del-bg: #7f1d1d;
-    --del-fg: #fecaca;
-    --ins-bg: #14532d;
-    --ins-fg: #bbf7d0;
-    --badge-bg: #334155;
-    --badge-fg: #e2e8f0;
+  :root:not([data-theme="light"]) {
+    --bg: #141412;
+    --surface: #1c1c19;
+    --surface-subtle: #242420;
+    --border: #2e2d28;
+    --border-strong: #3f3d36;
+    --ink: #f2efe9;
+    --ink-2: #b5b0a6;
+    --ink-3: #858075;
+    --accent: #d97757;
+    --accent-soft: #311f19;
+    --accent-ink: #f7c3b0;
+    --crimson: #df6b5f;
+    --crimson-soft: #321b19;
+    --crimson-ink: #f7beb8;
+    --forest: #5ca97e;
+    --forest-soft: #1a2d23;
+    --forest-ink: #b8e3ca;
+    --ochre: #d4a146;
+    --ochre-soft: #2e2514;
+    --ochre-ink: #f1d79e;
+    --pause: #98a2b0;
+    --pause-soft: #23262b;
+    --pause-ink: #cfd6df;
   }
 }
+html[data-theme="dark"] {
+  --bg: #141412;
+  --surface: #1c1c19;
+  --surface-subtle: #242420;
+  --border: #2e2d28;
+  --border-strong: #3f3d36;
+  --ink: #f2efe9;
+  --ink-2: #b5b0a6;
+  --ink-3: #858075;
+  --accent: #d97757;
+  --accent-soft: #311f19;
+  --accent-ink: #f7c3b0;
+  --crimson: #df6b5f;
+  --crimson-soft: #321b19;
+  --crimson-ink: #f7beb8;
+  --forest: #5ca97e;
+  --forest-soft: #1a2d23;
+  --forest-ink: #b8e3ca;
+  --ochre: #d4a146;
+  --ochre-soft: #2e2514;
+  --ochre-ink: #f1d79e;
+  --pause: #98a2b0;
+  --pause-soft: #23262b;
+  --pause-ink: #cfd6df;
+}
 * { box-sizing: border-box; }
+html, body { margin: 0; padding: 0; }
 body {
-  margin: 0;
-  font: 15px/1.5 system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+  font: 13.5px/1.5 var(--font-ui);
   background: var(--bg);
-  color: var(--text);
+  color: var(--ink);
+  padding-bottom: 92px;
+  -webkit-font-smoothing: antialiased;
 }
-main { max-width: 1080px; margin: 0 auto; padding: 24px 16px 64px; }
-header h1 { margin: 0 0 4px; font-size: 1.5rem; }
-.meta { color: var(--muted); font-size: 0.9rem; margin-bottom: 20px; }
-.metrics {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+button, input, select { font: inherit; color: inherit; }
+.studio-header {
+  position: sticky;
+  top: 0;
+  z-index: 30;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+}
+.header-inner {
+  max-width: 1120px;
+  margin: 0 auto;
+  padding: 12px 18px 0;
+}
+.header-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
   gap: 12px;
-  margin-bottom: 20px;
+  flex-wrap: wrap;
+  padding-bottom: 10px;
 }
-.metric {
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  padding: 12px 14px;
+.title-group { min-width: 0; }
+.title-group h1 {
+  margin: 0;
+  font-size: 1.08rem;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+  line-height: 1.25;
 }
-.metric .label { font-size: 0.8rem; color: var(--muted); text-transform: uppercase; }
-.metric .value { font-size: 1.35rem; font-weight: 700; margin-top: 2px; }
-.metric .sub { font-size: 0.82rem; color: var(--muted); }
-.audio-dock {
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  padding: 12px 14px;
-  margin-bottom: 20px;
+.generated-meta {
+  font-size: 0.78rem;
+  color: var(--ink-3);
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
 }
-.audio-row { display: flex; align-items: center; gap: 12px; margin: 6px 0; flex-wrap: wrap; }
-.audio-row audio { flex: 1; min-width: 240px; height: 34px; }
-.audio-label { font-size: 0.85rem; color: var(--muted); min-width: 160px; }
-.controls { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 16px; }
-.filter-btn {
+.header-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.seg-tabs {
+  display: inline-flex;
   border: 1px solid var(--border);
-  background: var(--surface);
-  color: var(--text);
-  border-radius: 999px;
-  padding: 5px 12px;
-  font-size: 0.85rem;
+  border-radius: 7px;
+  background: var(--surface-subtle);
+  padding: 2px;
+}
+.seg-tab {
+  border: 0;
+  background: transparent;
+  color: var(--ink-2);
+  padding: 4px 11px;
+  border-radius: 5px;
+  font-size: 0.82rem;
+  font-weight: 600;
   cursor: pointer;
 }
-.filter-btn.active { background: var(--accent); color: #ffffff; border-color: var(--accent); }
+.seg-tab.active {
+  background: var(--surface);
+  color: var(--ink);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
+}
+.hdr-btn {
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--ink);
+  border-radius: 6px;
+  padding: 5px 10px;
+  font-size: 0.82rem;
+  font-weight: 500;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.hdr-btn:hover { background: var(--surface-subtle); border-color: var(--border-strong); }
+.hdr-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+.count-pill {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 0.75rem;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+  font-weight: 600;
+}
+.export-wrap { position: relative; }
+.export-menu {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 6px);
+  min-width: 230px;
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  box-shadow: 0 10px 26px rgba(0, 0, 0, 0.14);
+  padding: 6px;
+  z-index: 40;
+}
+.export-item {
+  width: 100%;
+  text-align: left;
+  border: 0;
+  background: transparent;
+  padding: 7px 10px;
+  border-radius: 5px;
+  cursor: pointer;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 0.82rem;
+}
+.export-item:hover:not(:disabled) { background: var(--surface-subtle); }
+.export-item:disabled { opacity: 0.45; cursor: not-allowed; }
+.export-ext {
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  color: var(--ink-3);
+}
+.metric-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  padding: 8px 0 9px;
+  border-top: 1px solid var(--border);
+  font-size: 0.8rem;
+  color: var(--ink-2);
+}
+.metric-seg {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 5px;
+  white-space: nowrap;
+}
+.metric-seg + .metric-seg {
+  padding-left: 14px;
+  border-left: 1px solid var(--border);
+}
+.metric-k { color: var(--ink-3); font-weight: 500; }
+.metric-v {
+  color: var(--ink);
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+}
+.metric-ok { color: var(--forest); }
+.metric-warn { color: var(--crimson); }
+.workspace {
+  max-width: 1120px;
+  margin: 0 auto;
+  padding: 16px 18px 28px;
+}
+.toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+.filter-group {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+.filter-btn, .triage-btn {
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--ink-2);
+  border-radius: 6px;
+  padding: 4px 9px;
+  font-size: 0.8rem;
+  cursor: pointer;
+}
+.filter-btn:hover, .triage-btn:hover {
+  border-color: var(--border-strong);
+  color: var(--ink);
+}
+.filter-btn.active, .triage-btn.active {
+  background: var(--accent);
+  color: #ffffff;
+  border-color: var(--accent);
+}
+.toolbar-sep {
+  width: 1px;
+  height: 20px;
+  background: var(--border);
+  margin: 0 2px;
+}
+.toggle-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 0.8rem;
+  color: var(--ink-2);
+  padding: 3px 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface);
+  cursor: pointer;
+  user-select: none;
+}
+.doc-select, .rate-select, .track-select {
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--ink);
+  border-radius: 6px;
+  padding: 4px 8px;
+  font-size: 0.8rem;
+}
 .search {
   margin-left: auto;
   border: 1px solid var(--border);
   background: var(--surface);
-  color: var(--text);
+  color: var(--ink);
+  border-radius: 6px;
+  padding: 5px 10px;
+  min-width: 200px;
+  font-size: 0.82rem;
+}
+.search:focus, .issue-note:focus {
+  outline: 2px solid var(--accent);
+  outline-offset: -1px;
+}
+.issue-list {
+  border: 1px solid var(--border);
   border-radius: 8px;
-  padding: 6px 10px;
-  min-width: 220px;
+  background: var(--surface);
+  overflow: hidden;
 }
 .issue {
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  padding: 14px;
-  margin-bottom: 12px;
+  display: grid;
+  grid-template-columns: 142px minmax(0, 1fr) auto;
+  gap: 12px;
+  align-items: start;
+  padding: 11px 14px;
+  border-bottom: 1px solid var(--border);
+  border-left: 3px solid var(--border-strong);
+  transition: background 0.1s ease, opacity 0.12s ease;
 }
-.issue-head { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 8px; }
-.badge {
-  display: inline-block;
-  border-radius: 6px;
-  padding: 2px 8px;
-  font-size: 0.78rem;
-  font-weight: 600;
-  background: var(--badge-bg);
-  color: var(--badge-fg);
+.issue:last-child { border-bottom: 0; }
+.issue[data-kind="omission"], .issue[data-kind="unaligned"] { border-left-color: var(--crimson); }
+.issue[data-kind="insertion"] { border-left-color: var(--forest); }
+.issue[data-kind="substitution"], .issue[data-kind="drift"], .issue[data-kind="low_confidence"] {
+  border-left-color: var(--ochre);
+}
+.issue[data-kind="long_pause"], .issue[data-kind="interpolated"] {
+  border-left-color: var(--pause);
+}
+.issue.selected {
+  background: var(--surface-subtle);
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+.issue[data-triage="pickup"] {
+  background: var(--accent-soft);
+}
+.issue[data-triage="dismissed"] {
+  opacity: 0.5;
+}
+.issue-left {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
 }
 .seek-btn {
   border: 1px solid var(--border);
-  background: transparent;
-  color: var(--accent);
-  border-radius: 6px;
-  padding: 2px 8px;
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: 0.82rem;
+  background: var(--surface);
+  color: var(--accent-ink);
+  border-radius: 5px;
+  padding: 3px 8px;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 0.78rem;
+  font-weight: 600;
   cursor: pointer;
+  text-align: left;
+  white-space: nowrap;
 }
-.diff { line-height: 1.7; padding: 8px 10px; border-radius: 6px; border: 1px solid var(--border); }
+.seek-btn:hover { background: var(--accent-soft); border-color: var(--accent); }
+.issue-id-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.issue-id {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 0.74rem;
+  color: var(--ink-3);
+}
+.micro-kind {
+  font-size: 0.68rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  padding: 1px 5px;
+  border-radius: 4px;
+}
+.micro-omission, .micro-unaligned { background: var(--crimson-soft); color: var(--crimson-ink); }
+.micro-insertion { background: var(--forest-soft); color: var(--forest-ink); }
+.micro-substitution, .micro-drift, .micro-low_confidence {
+  background: var(--ochre-soft);
+  color: var(--ochre-ink);
+}
+.micro-long_pause, .micro-interpolated { background: var(--pause-soft); color: var(--pause-ink); }
+.issue-center { min-width: 0; }
+.issue-prose {
+  font: 16px/1.65 var(--font-prose);
+  color: var(--ink);
+  word-wrap: break-word;
+}
+.prose-ctx { color: var(--ink-2); }
 .diff-del {
-  background: var(--del-bg);
-  color: var(--del-fg);
+  background: var(--crimson-soft);
+  color: var(--crimson-ink);
   text-decoration: line-through;
-  padding: 0 3px;
+  padding: 1px 4px;
   border-radius: 3px;
 }
 .diff-ins {
-  background: var(--ins-bg);
-  color: var(--ins-fg);
+  background: var(--forest-soft);
+  color: var(--forest-ink);
   text-decoration: none;
-  padding: 0 3px;
+  padding: 1px 4px;
   border-radius: 3px;
+  border-bottom: 1.5px solid var(--forest);
 }
-.diff-empty { color: var(--muted); font-style: italic; }
-.ctx { margin-top: 6px; font-size: 0.84rem; color: var(--muted); }
+.pause-chip {
+  display: inline-block;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 0.76rem;
+  font-weight: 600;
+  background: var(--pause-soft);
+  color: var(--pause-ink);
+  border: 1px solid var(--border-strong);
+  padding: 1px 7px;
+  border-radius: 999px;
+  vertical-align: middle;
+  margin: 0 3px;
+}
+.issue-meta {
+  margin-top: 5px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 0.77rem;
+  color: var(--ink-3);
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+.low-asr-tag {
+  font-family: var(--font-ui);
+  font-size: 0.72rem;
+  font-weight: 600;
+  background: var(--ochre-soft);
+  color: var(--ochre-ink);
+  padding: 1px 6px;
+  border-radius: 4px;
+}
+.issue-note-wrap { margin-top: 7px; }
+.issue-note {
+  width: 100%;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--ink);
+  border-radius: 5px;
+  padding: 4px 8px;
+  font-size: 0.82rem;
+}
+.issue-actions {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+.act-btn {
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--ink-2);
+  border-radius: 5px;
+  padding: 4px 8px;
+  font-size: 0.76rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+.act-btn:hover { border-color: var(--border-strong); color: var(--ink); }
+.act-btn.active-pickup {
+  background: var(--accent);
+  color: #ffffff;
+  border-color: var(--accent);
+}
+.act-btn.active-dismiss {
+  background: var(--pause);
+  color: #ffffff;
+  border-color: var(--pause);
+}
+.act-btn.has-note {
+  border-color: var(--accent);
+  color: var(--accent-ink);
+}
 .empty {
   text-align: center;
-  padding: 36px;
-  color: var(--muted);
+  padding: 36px 20px;
+  color: var(--ink-3);
   background: var(--surface);
   border: 1px solid var(--border);
-  border-radius: 10px;
+  border-radius: 8px;
 }
-.hidden { display: none; }
+.ra-chapters {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  flex: 1;
+}
+.ra-chap-btn {
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--ink-2);
+  border-radius: 6px;
+  padding: 3px 9px;
+  font-size: 0.78rem;
+  cursor: pointer;
+}
+.ra-chap-btn:hover { border-color: var(--border-strong); color: var(--ink); }
+.ra-container {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+  overflow: hidden;
+}
+.ra-group-head {
+  position: sticky;
+  top: 94px;
+  z-index: 10;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 7px 14px;
+  background: var(--surface-subtle);
+  border-top: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: var(--ink-2);
+}
+.ra-group-head:first-child { border-top: 0; }
+.ra-group-meta {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 0.75rem;
+  color: var(--ink-3);
+}
+.ra-row {
+  display: grid;
+  grid-template-columns: 108px minmax(0, 1fr) auto;
+  gap: 12px;
+  align-items: baseline;
+  padding: 9px 14px;
+  border-bottom: 1px solid var(--border);
+  cursor: pointer;
+}
+.ra-row:last-child { border-bottom: 0; }
+.ra-row:hover { background: var(--surface-subtle); }
+.ra-row.active-sentence {
+  background: var(--accent-soft);
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+.ra-time {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 0.78rem;
+  color: var(--ink-3);
+}
+.ra-text {
+  font: 16px/1.65 var(--font-prose);
+  color: var(--ink);
+}
+.ra-badge {
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--ochre-soft);
+  color: var(--ochre-ink);
+}
+.transport-bar {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 40;
+  background: var(--surface);
+  border-top: 1px solid var(--border-strong);
+  box-shadow: 0 -4px 18px rgba(0, 0, 0, 0.08);
+}
+.transport-error {
+  background: var(--crimson-soft);
+  color: var(--crimson-ink);
+  border-bottom: 1px solid var(--crimson);
+  padding: 6px 18px;
+  font-size: 0.8rem;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+}
+.transport-inner {
+  max-width: 1120px;
+  margin: 0 auto;
+  padding: 10px 18px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.tp-btn {
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--ink);
+  border-radius: 6px;
+  padding: 5px 9px;
+  font-size: 0.8rem;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.tp-btn:hover { background: var(--surface-subtle); border-color: var(--border-strong); }
+.tp-btn.primary {
+  background: var(--accent);
+  color: #ffffff;
+  border-color: var(--accent);
+  min-width: 72px;
+}
+.tp-btn.clip-on {
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+  border-color: var(--accent);
+}
+.scrubber-col {
+  flex: 1;
+  min-width: 180px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.scrubber-meta {
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 0.74rem;
+  color: var(--ink-2);
+}
+.tp-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 360px;
+}
+.tp-time {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.scrubber {
+  position: relative;
+  height: 12px;
+  border-radius: 999px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+  cursor: pointer;
+  touch-action: none;
+}
+.scrubber-clip {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  background: var(--accent-soft);
+  border-left: 1px solid var(--accent);
+  border-right: 1px solid var(--accent);
+  pointer-events: none;
+}
+.scrubber-fill {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: 0;
+  background: var(--accent);
+  border-radius: 999px;
+  pointer-events: none;
+}
+.scrubber-thumb {
+  position: absolute;
+  top: 50%;
+  left: 0;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: var(--accent);
+  border: 2px solid var(--surface);
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+}
+.shortcuts-popover {
+  position: fixed;
+  right: 18px;
+  top: 64px;
+  width: 300px;
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  box-shadow: 0 12px 30px rgba(0, 0, 0, 0.16);
+  padding: 12px 14px;
+  z-index: 50;
+}
+.shortcuts-popover h2 {
+  margin: 0 0 8px;
+  font-size: 0.88rem;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+.shortcut-row {
+  display: flex;
+  justify-content: space-between;
+  padding: 3px 0;
+  font-size: 0.8rem;
+  color: var(--ink-2);
+}
+kbd {
+  font-family: var(--font-mono);
+  font-size: 0.74rem;
+  padding: 1px 5px;
+  border-radius: 4px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface-subtle);
+  color: var(--ink);
+}
+.hidden { display: none !important; }
+@media (max-width: 720px) {
+  .issue { grid-template-columns: 1fr; }
+  .ra-row { grid-template-columns: 1fr; gap: 4px; }
+  .search { margin-left: 0; width: 100%; }
+}
 """
 
 _JS = """
 (function () {
-  var activeFilter = "all";
+  var PRE_ROLL = 0.6;
+  var POST_ROLL = 0.6;
+  var MIN_CLIP_SEC = 1.2;
+
+  var dataEl = document.getElementById("readalign-data");
+  var DATA = { meta: {}, tracks: [], issues: [], sentences: [], kindColors: {} };
+  if (dataEl) {
+    try { DATA = JSON.parse(dataEl.textContent || "{}"); } catch (e) {}
+  }
+
+  var storageKey = (DATA.meta && DATA.meta.storage_key) || "readalign:triage:v1:default";
+  var memoryStore = {};
+  function readStorage(key, fallback) {
+    try {
+      var raw = window.localStorage.getItem(key);
+      return raw === null ? fallback : raw;
+    } catch (e) {
+      return Object.prototype.hasOwnProperty.call(memoryStore, key) ? memoryStore[key] : fallback;
+    }
+  }
+  function writeStorage(key, value) {
+    memoryStore[key] = value;
+    try { window.localStorage.setItem(key, value); } catch (e) {}
+  }
+
+  var triage = {};
+  try {
+    var savedTriage = readStorage(storageKey, "");
+    if (savedTriage) { triage = JSON.parse(savedTriage) || {}; }
+  } catch (e) { triage = {}; }
+
+  function saveTriage() {
+    writeStorage(storageKey, JSON.stringify(triage));
+  }
+
+  // Theme toggle
+  var savedTheme = readStorage("readalign:theme", "");
+  if (savedTheme === "light" || savedTheme === "dark") {
+    document.documentElement.dataset.theme = savedTheme;
+  }
+  var themeBtn = document.querySelector('[data-action="toggle-theme"]');
+  function syncThemeLabel() {
+    if (!themeBtn) { return; }
+    var active = document.documentElement.dataset.theme;
+    if (!active) {
+      active = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches
+        ? "dark" : "light";
+    }
+    themeBtn.textContent = active === "dark" ? "Light" : "Dark";
+  }
+  syncThemeLabel();
+  if (themeBtn) {
+    themeBtn.addEventListener("click", function () {
+      var cur = document.documentElement.dataset.theme;
+      if (!cur) {
+        cur = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches
+          ? "dark" : "light";
+      }
+      var next = cur === "dark" ? "light" : "dark";
+      document.documentElement.dataset.theme = next;
+      writeStorage("readalign:theme", next);
+      syncThemeLabel();
+    });
+  }
+
+  // Clock formatting (H:MM:SS.mmm)
+  function formatClock(seconds) {
+    var s = Math.max(0, Number(seconds) || 0);
+    var totalMs = Math.round(s * 1000);
+    var ms = totalMs % 1000;
+    var totalSec = Math.floor(totalMs / 1000);
+    var sec = totalSec % 60;
+    var totalMin = Math.floor(totalSec / 60);
+    var min = totalMin % 60;
+    var hr = Math.floor(totalMin / 60);
+    return hr + ":" + String(min).padStart(2, "0") + ":" +
+      String(sec).padStart(2, "0") + "." + String(ms).padStart(3, "0");
+  }
+
+  // DOM references
+  var activeTab = (DATA.meta && DATA.meta.default_tab) || "issues";
+  var tabButtons = Array.prototype.slice.call(document.querySelectorAll(".seg-tab"));
+  var viewIssues = document.getElementById("view-issues");
+  var viewReadalong = document.getElementById("view-readalong");
+  var issueCards = Array.prototype.slice.call(document.querySelectorAll(".issue"));
+  var filterButtons = Array.prototype.slice.call(document.querySelectorAll(".filter-btn"));
+  var triageButtons = Array.prototype.slice.call(document.querySelectorAll(".triage-btn"));
+  var docFilter = document.getElementById("doc-filter");
+  var hideLowAsr = document.getElementById("hide-low-asr");
   var searchInput = document.getElementById("search-input");
-  var cards = Array.prototype.slice.call(document.querySelectorAll(".issue"));
-  var buttons = Array.prototype.slice.call(document.querySelectorAll(".filter-btn"));
+  var exportToggle = document.querySelector('[data-action="toggle-export"]');
+  var exportMenu = document.getElementById("export-menu");
+  var exportBadge = document.getElementById("export-pickup-badge");
+  var exportItems = Array.prototype.slice.call(document.querySelectorAll(".export-item"));
+  var shortcutsBtn = document.querySelector('[data-action="toggle-shortcuts"]');
+  var shortcutsPop = document.getElementById("shortcuts-popover");
+  var shortcutsClose = document.getElementById("shortcuts-close");
+  var pickupCountEl = document.getElementById("triage-pickup-count");
+  var dismissedCountEl = document.getElementById("triage-dismissed-count");
+  var openCountEl = document.getElementById("triage-open-count");
+
+  var issueById = {};
+  (DATA.issues || []).forEach(function (item) { issueById[item.id] = item; });
+
+  function setTab(tab) {
+    activeTab = tab;
+    tabButtons.forEach(function (btn) {
+      var on = btn.dataset.tab === tab;
+      btn.classList.toggle("active", on);
+      btn.setAttribute("aria-selected", on ? "true" : "false");
+    });
+    if (viewIssues) { viewIssues.classList.toggle("hidden", tab !== "issues"); }
+    if (viewReadalong) { viewReadalong.classList.toggle("hidden", tab !== "readalong"); }
+  }
+  tabButtons.forEach(function (btn) {
+    btn.addEventListener("click", function () { setTab(btn.dataset.tab || "issues"); });
+  });
+
+  // Issue filtering and triage state
+  var activeKind = "all";
+  var activeTriageFilter = "all";
+  var selectedIssueId = issueCards.length ? (issueCards[0].dataset.issueId || "") : "";
+
+  function getTriageEntry(id) {
+    return triage[id] || { status: "open", note: "" };
+  }
+
+  function updateTriageUI() {
+    var pickups = 0;
+    var dismissed = 0;
+    var total = issueCards.length;
+    issueCards.forEach(function (card) {
+      var id = card.dataset.issueId || "";
+      var entry = getTriageEntry(id);
+      var status = entry.status || "open";
+      if (status === "pickup") { pickups += 1; }
+      else if (status === "dismissed") { dismissed += 1; }
+      card.dataset.triage = status;
+      var pBtn = card.querySelector('[data-action="pickup"]');
+      var dBtn = card.querySelector('[data-action="dismiss"]');
+      var nBtn = card.querySelector('[data-action="note"]');
+      var noteWrap = card.querySelector(".issue-note-wrap");
+      var noteInput = card.querySelector(".issue-note");
+      if (pBtn) { pBtn.classList.toggle("active-pickup", status === "pickup"); }
+      if (dBtn) { dBtn.classList.toggle("active-dismiss", status === "dismissed"); }
+      if (noteInput && noteInput.value !== (entry.note || "")) {
+        noteInput.value = entry.note || "";
+      }
+      var hasNote = Boolean(entry.note && entry.note.trim());
+      if (nBtn) { nBtn.classList.toggle("has-note", hasNote); }
+      if (noteWrap && hasNote) { noteWrap.classList.remove("hidden"); }
+    });
+    var open = Math.max(0, total - pickups - dismissed);
+    if (pickupCountEl) { pickupCountEl.textContent = String(pickups); }
+    if (dismissedCountEl) { dismissedCountEl.textContent = String(dismissed); }
+    if (openCountEl) { openCountEl.textContent = String(open); }
+    if (exportBadge) { exportBadge.textContent = String(pickups); }
+    exportItems.forEach(function (item) {
+      item.disabled = pickups === 0;
+      item.title = pickups === 0 ? "Mark at least one issue as Pickup to export" : "";
+    });
+  }
 
   function applyFilters() {
     var query = (searchInput ? searchInput.value : "").trim().toLowerCase();
-    cards.forEach(function (card) {
+    var docVal = docFilter ? docFilter.value : "all";
+    var hideLow = Boolean(hideLowAsr && hideLowAsr.checked);
+    issueCards.forEach(function (card) {
       var flags = (card.dataset.flags || "").split(" ");
-      var matchKind = activeFilter === "all" || flags.indexOf(activeFilter) !== -1;
+      var status = card.dataset.triage || "open";
+      var matchKind = activeKind === "all" || flags.indexOf(activeKind) !== -1;
+      var matchTriage = activeTriageFilter === "all" || status === activeTriageFilter;
+      var matchDoc = docVal === "all" || (card.dataset.doc || "") === docVal;
+      var matchConf = !hideLow || card.dataset.lowAsr !== "true";
       var matchText = !query || (card.textContent || "").toLowerCase().indexOf(query) !== -1;
-      card.classList.toggle("hidden", !(matchKind && matchText));
+      var visible = matchKind && matchTriage && matchDoc && matchConf && matchText;
+      card.classList.toggle("hidden", !visible);
     });
   }
 
-  buttons.forEach(function (btn) {
+  function selectIssueCard(card, scrollIntoView) {
+    if (!card) { return; }
+    selectedIssueId = card.dataset.issueId || "";
+    issueCards.forEach(function (el) {
+      el.classList.toggle("selected", el === card);
+    });
+    if (scrollIntoView) {
+      try { card.scrollIntoView({ block: "nearest", behavior: "smooth" }); } catch (e) {}
+    }
+  }
+
+  function visibleIssueCards() {
+    return issueCards.filter(function (c) { return !c.classList.contains("hidden"); });
+  }
+
+  function toggleStatus(issueId, targetStatus) {
+    if (!issueId) { return; }
+    var cur = getTriageEntry(issueId);
+    var nextStatus = cur.status === targetStatus ? "open" : targetStatus;
+    triage[issueId] = { status: nextStatus, note: cur.note || "" };
+    saveTriage();
+    updateTriageUI();
+    applyFilters();
+  }
+
+  filterButtons.forEach(function (btn) {
     btn.addEventListener("click", function () {
-      activeFilter = btn.dataset.filter || "all";
-      buttons.forEach(function (b) { b.classList.toggle("active", b === btn); });
+      activeKind = btn.dataset.filter || "all";
+      filterButtons.forEach(function (b) { b.classList.toggle("active", b === btn); });
       applyFilters();
     });
   });
+  triageButtons.forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      activeTriageFilter = btn.dataset.triageFilter || "all";
+      triageButtons.forEach(function (b) { b.classList.toggle("active", b === btn); });
+      applyFilters();
+    });
+  });
+  if (docFilter) { docFilter.addEventListener("change", applyFilters); }
+  if (hideLowAsr) { hideLowAsr.addEventListener("change", applyFilters); }
+  if (searchInput) { searchInput.addEventListener("input", applyFilters); }
 
-  if (searchInput) {
-    searchInput.addEventListener("input", applyFilters);
+  issueCards.forEach(function (card) {
+    var id = card.dataset.issueId || "";
+    card.addEventListener("click", function (ev) {
+      if (ev.target && ev.target.closest("button, input")) { return; }
+      selectIssueCard(card, false);
+    });
+    var pBtn = card.querySelector('[data-action="pickup"]');
+    if (pBtn) {
+      pBtn.addEventListener("click", function () {
+        selectIssueCard(card, false);
+        toggleStatus(id, "pickup");
+      });
+    }
+    var dBtn = card.querySelector('[data-action="dismiss"]');
+    if (dBtn) {
+      dBtn.addEventListener("click", function () {
+        selectIssueCard(card, false);
+        toggleStatus(id, "dismissed");
+      });
+    }
+    var nBtn = card.querySelector('[data-action="note"]');
+    var noteWrap = card.querySelector(".issue-note-wrap");
+    var noteInput = card.querySelector(".issue-note");
+    if (nBtn && noteWrap && noteInput) {
+      nBtn.addEventListener("click", function () {
+        selectIssueCard(card, false);
+        noteWrap.classList.toggle("hidden");
+        if (!noteWrap.classList.contains("hidden")) { noteInput.focus(); }
+      });
+    }
+    if (noteInput) {
+      noteInput.addEventListener("input", function () {
+        var cur = getTriageEntry(id);
+        triage[id] = { status: cur.status || "open", note: noteInput.value };
+        saveTriage();
+        if (nBtn) { nBtn.classList.toggle("has-note", Boolean(noteInput.value.trim())); }
+      });
+    }
+  });
+
+  // Confirmed pickups client-side export
+  function confirmedPickups() {
+    return (DATA.issues || []).filter(function (item) {
+      return getTriageEntry(item.id).status === "pickup";
+    });
+  }
+  function csvCell(val) {
+    var s = String(val === undefined || val === null ? "" : val);
+    if (/[",\\r\\n]/.test(s)) { return '"' + s.replace(/"/g, '""') + '"'; }
+    return s;
+  }
+  function mdCell(val) {
+    var s = String(val === undefined || val === null ? "" : val);
+    return s.replace(/\\s+/g, " ").trim().replace(/\\|/g, "\\\\|");
+  }
+  function buildPickupsMarkdown(items) {
+    var lines = [
+      "# Confirmed Audiobook Pickups",
+      "",
+      "- Confirmed pickups: **" + items.length + "**",
+      "",
+      "| ID | Kind | Audio | Track Time | Book Time | Duration | Location | " +
+        "Book | Spoken | ASR Conf | Note |",
+      "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+    ];
+    items.forEach(function (it) {
+      var note = (getTriageEntry(it.id).note || "").trim();
+      var loc = (it.document || "") + (it.sentence_id ? "#" + it.sentence_id : "");
+      var lowTag = it.low_asr_confidence ? " (Low ASR conf.)" : "";
+      var asrConf = it.asr_confidence !== null && it.asr_confidence !== undefined
+        ? Math.round(Number(it.asr_confidence) * 100) + "%" + lowTag
+        : (it.low_asr_confidence ? "Low ASR conf." : "");
+      lines.push(
+        "| " + [
+          mdCell(it.id), mdCell(it.kind), mdCell(it.audio_file),
+          formatClock(it.track_time), formatClock(it.book_time),
+          Number(it.duration || 0).toFixed(2) + "s", mdCell(loc),
+          mdCell(it.book_text), mdCell(it.spoken_text), mdCell(asrConf), mdCell(note)
+        ].join(" | ") + " |"
+      );
+    });
+    return lines.join("\\n") + "\\n";
+  }
+  function buildPickupsCsv(items) {
+    var headers = [
+      "id", "kind", "document", "sentence_id", "track_index", "audio_file",
+      "book_time", "track_time", "duration", "book_text", "spoken_text",
+      "context", "asr_confidence", "low_asr_confidence", "note"
+    ];
+    var rows = [headers.join(",")];
+    items.forEach(function (it) {
+      var note = (getTriageEntry(it.id).note || "").trim();
+      var asrVal = it.asr_confidence === null || it.asr_confidence === undefined
+        ? "" : Number(it.asr_confidence).toFixed(4);
+      var vals = [
+        it.id, it.kind, it.document, it.sentence_id, it.track_index, it.audio_file,
+        it.book_time, it.track_time, it.duration, it.book_text, it.spoken_text,
+        it.context, asrVal, it.low_asr_confidence ? "Low ASR conf." : "", note
+      ];
+      rows.push(vals.map(csvCell).join(","));
+    });
+    return rows.join("\\n") + "\\n";
+  }
+  function buildReaperCsv(items) {
+    var colors = DATA.kindColors || {};
+    var rows = ["#,Name,Start,End,Length,Color"];
+    items.forEach(function (it, idx) {
+      var start = Number(it.book_time || 0);
+      var dur = Math.max(0, Number(it.duration || 0));
+      var prefix = dur > 0 ? "R" : "M";
+      var note = (getTriageEntry(it.id).note || "").trim();
+      var snippet = it.book_text || it.spoken_text || it.context || "";
+      if (snippet.length > 48) { snippet = snippet.slice(0, 45).trim() + "..."; }
+      var name = (it.id || "") + " " + (it.kind || "issue") + (snippet ? ": " + snippet : "");
+      if (note) { name += " [" + note + "]"; }
+      var color = colors[it.kind] || "64748B";
+      rows.push([
+        prefix + (idx + 1), name, formatClock(start),
+        formatClock(start + dur), formatClock(dur), color
+      ].map(csvCell).join(","));
+    });
+    return rows.join("\\n") + "\\n";
+  }
+  function downloadText(filename, content, mime) {
+    var blob = new Blob([content], { type: mime });
+    var url = URL.createObjectURL(blob);
+    var a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
   }
 
-  var pendingSeeks = {};
+  if (exportToggle && exportMenu) {
+    exportToggle.addEventListener("click", function () {
+      exportMenu.classList.toggle("hidden");
+    });
+    document.addEventListener("click", function (ev) {
+      if (!exportMenu.classList.contains("hidden") && !ev.target.closest(".export-wrap")) {
+        exportMenu.classList.add("hidden");
+      }
+    });
+  }
+  exportItems.forEach(function (item) {
+    item.addEventListener("click", function () {
+      var picks = confirmedPickups();
+      if (!picks.length) { return; }
+      var fmt = item.dataset.export || "";
+      if (fmt === "md") {
+        downloadText(
+          "pickups-confirmed.md", buildPickupsMarkdown(picks), "text/markdown;charset=utf-8"
+        );
+      } else if (fmt === "csv") {
+        downloadText(
+          "pickups-confirmed.csv", buildPickupsCsv(picks), "text/csv;charset=utf-8"
+        );
+      } else if (fmt === "reaper") {
+        downloadText(
+          "markers-reaper.csv", buildReaperCsv(picks), "text/csv;charset=utf-8"
+        );
+      }
+      if (exportMenu) { exportMenu.classList.add("hidden"); }
+    });
+  });
 
-  function seekAndPlay(player, time) {
+  // Shortcuts popover
+  function toggleShortcuts(force) {
+    if (!shortcutsPop) { return; }
+    var isHidden = shortcutsPop.classList.contains("hidden");
+    var nextHidden = typeof force === "boolean" ? !force : !isHidden;
+    shortcutsPop.classList.toggle("hidden", nextHidden);
+  }
+  if (shortcutsBtn) {
+    shortcutsBtn.addEventListener("click", function () { toggleShortcuts(); });
+  }
+  if (shortcutsClose) {
+    shortcutsClose.addEventListener("click", function () { toggleShortcuts(false); });
+  }
+
+  // Audio transport & clip mode
+  var players = {};
+  var trackOrder = [];
+  document.querySelectorAll(".audio-pool audio[data-track]").forEach(function (el) {
+    var tid = String(el.dataset.track || "");
+    players[tid] = el;
+    trackOrder.push(tid);
+  });
+
+  var tpPlay = document.getElementById("tp-play");
+  var tpReplay = document.getElementById("tp-replay");
+  var tpBack = document.getElementById("tp-back");
+  var tpFwd = document.getElementById("tp-fwd");
+  var tpMode = document.getElementById("tp-mode");
+  var tpScrubber = document.getElementById("tp-scrubber");
+  var tpClipBand = document.getElementById("tp-clip-band");
+  var tpFill = document.getElementById("tp-fill");
+  var tpThumb = document.getElementById("tp-thumb");
+  var tpTime = document.getElementById("tp-time");
+  var tpLabel = document.getElementById("tp-label");
+  var tpRate = document.getElementById("tp-rate");
+  var tpTrack = document.getElementById("tp-track");
+  var tpError = document.getElementById("transport-error");
+  var tpErrorMsg = document.getElementById("transport-error-msg");
+  var tpErrorDismiss = document.getElementById("transport-error-dismiss");
+
+  var activeTrackId = trackOrder.length ? trackOrder[0] : "";
+  var clipMode = true;
+  var clipStart = null;
+  var clipEnd = null;
+  var pendingSeeks = {};
+  var playbackRate = parseFloat(readStorage("readalign:rate", "1")) || 1;
+  if (tpRate) {
+    tpRate.value = String(playbackRate);
+  }
+
+  function activePlayer() {
+    return players[activeTrackId] || null;
+  }
+
+  function showAudioError(uri) {
+    if (!tpError || !tpErrorMsg) { return; }
+    tpErrorMsg.textContent = "Cannot load or play audio (" + (uri || "no audio source") +
+      "). Verify the audio path exists, or serve this folder with: python -m http.server";
+    tpError.classList.remove("hidden");
+  }
+  function clearAudioError() {
+    if (tpError) { tpError.classList.add("hidden"); }
+  }
+  if (tpErrorDismiss) { tpErrorDismiss.addEventListener("click", clearAudioError); }
+
+  function pauseAllExcept(keepTrack) {
+    Object.keys(players).forEach(function (tid) {
+      if (tid !== keepTrack) {
+        try { players[tid].pause(); } catch (e) {}
+      }
+    });
+  }
+
+  function updateModeButton() {
+    if (!tpMode) { return; }
+    tpMode.textContent = clipMode ? "Clip" : "Continuous";
+    tpMode.classList.toggle("clip-on", clipMode);
+    tpMode.setAttribute("aria-pressed", clipMode ? "true" : "false");
+  }
+  updateModeButton();
+
+  function updateTransportReadout() {
+    var player = activePlayer();
+    var cur = player && isFinite(player.currentTime) ? player.currentTime : 0;
+    var dur = player && isFinite(player.duration) && player.duration > 0 ? player.duration : 0;
+    if (tpTime) {
+      tpTime.textContent = formatClock(cur) + " / " + (dur > 0 ? formatClock(dur) : "0:00:00.000");
+    }
+    var pct = dur > 0 ? Math.min(100, Math.max(0, (cur / dur) * 100)) : 0;
+    if (tpFill) { tpFill.style.width = pct + "%"; }
+    if (tpThumb) { tpThumb.style.left = pct + "%"; }
+    if (tpScrubber) {
+      tpScrubber.setAttribute("aria-valuenow", String(Math.round(cur * 100) / 100));
+      tpScrubber.setAttribute("aria-valuemax", String(Math.round(dur * 100) / 100));
+    }
+    if (tpClipBand) {
+      if (clipStart !== null && clipEnd !== null && dur > 0) {
+        var cStart = Math.min(dur, Math.max(0, clipStart));
+        var cEnd = Math.min(dur, Math.max(cStart, clipEnd));
+        tpClipBand.style.left = ((cStart / dur) * 100) + "%";
+        tpClipBand.style.width = (((cEnd - cStart) / dur) * 100) + "%";
+        tpClipBand.classList.remove("hidden");
+      } else {
+        tpClipBand.classList.add("hidden");
+      }
+    }
+    if (tpPlay) {
+      tpPlay.textContent = player && !player.paused ? "Pause" : "Play";
+    }
+    if (tpTrack && activeTrackId) {
+      tpTrack.value = activeTrackId;
+    }
+  }
+
+  function seekAndPlay(player, time, autoplay) {
     try {
-      player.currentTime = time;
-      var p = player.play();
-      if (p && typeof p.catch === "function") { p.catch(function () {}); }
-    } catch (e) {}
+      player.playbackRate = playbackRate;
+      var clamped = isFinite(player.duration) && player.duration > 0
+        ? Math.min(Math.max(0, time), Math.max(0, player.duration - 0.01))
+        : Math.max(0, time);
+      player.currentTime = clamped;
+      if (autoplay) {
+        var p = player.play();
+        if (p && typeof p.catch === "function") {
+          p.catch(function () { showAudioError(player.getAttribute("src") || ""); });
+        }
+      }
+      updateTransportReadout();
+    } catch (e) {
+      showAudioError(player.getAttribute("src") || "");
+    }
+  }
+
+  function seekTrack(trackId, time, autoplay) {
+    var tid = String(trackId || "");
+    var player = players[tid];
+    if (!player || isNaN(time)) {
+      showAudioError("track " + tid);
+      return;
+    }
+    clearAudioError();
+    activeTrackId = tid;
+    pauseAllExcept(tid);
+    if (pendingSeeks[tid]) {
+      player.removeEventListener("loadedmetadata", pendingSeeks[tid]);
+      delete pendingSeeks[tid];
+    }
+    if (player.readyState >= 1) {
+      seekAndPlay(player, time, autoplay);
+      return;
+    }
+    var onLoaded = function () {
+      delete pendingSeeks[tid];
+      seekAndPlay(player, time, autoplay);
+    };
+    pendingSeeks[tid] = onLoaded;
+    player.addEventListener("loadedmetadata", onLoaded, { once: true });
+    try { player.load(); } catch (e) { showAudioError(player.getAttribute("src") || ""); }
+  }
+
+  function playIssue(issueId, autoplay) {
+    var card = issueCards.find(function (c) { return c.dataset.issueId === issueId; });
+    if (!card) { return; }
+    selectIssueCard(card, false);
+    var track = card.dataset.track || "";
+    var time = parseFloat(card.dataset.time || "0");
+    var dur = parseFloat(card.dataset.duration || "0");
+    if (clipMode) {
+      clipStart = Math.max(0, time - PRE_ROLL);
+      clipEnd = Math.max(clipStart + MIN_CLIP_SEC, time + Math.max(dur, 0.3) + POST_ROLL);
+    } else {
+      clipStart = null;
+      clipEnd = null;
+    }
+    if (tpLabel) {
+      var meta = issueById[issueId];
+      var sid = meta && meta.sentence_id ? "#" + meta.sentence_id : "";
+      var loc = meta && meta.document ? meta.document + sid : "";
+      tpLabel.textContent = issueId + (loc ? " | " + loc : "");
+    }
+    var target = clipMode && clipStart !== null ? clipStart : time;
+    seekTrack(track, target, autoplay);
   }
 
   document.querySelectorAll(".seek-btn").forEach(function (btn) {
     btn.addEventListener("click", function () {
-      var track = btn.dataset.track || "";
-      var time = parseFloat(btn.dataset.time || "0");
-      var player = document.querySelector('audio[data-track="' + track + '"]');
-      if (!player || isNaN(time)) { return; }
-      if (pendingSeeks[track]) {
-        player.removeEventListener("loadedmetadata", pendingSeeks[track]);
-        delete pendingSeeks[track];
+      var id = btn.dataset.issueId || "";
+      if (id) {
+        playIssue(id, true);
+      } else {
+        var track = btn.dataset.track || "";
+        var time = parseFloat(btn.dataset.time || "0");
+        clipStart = null;
+        clipEnd = null;
+        seekTrack(track, time, true);
       }
-      if (player.readyState >= 1) {
-        seekAndPlay(player, time);
-        return;
-      }
-      var onLoaded = function () {
-        delete pendingSeeks[track];
-        seekAndPlay(player, time);
-      };
-      pendingSeeks[track] = onLoaded;
-      player.addEventListener("loadedmetadata", onLoaded, { once: true });
-      try { player.load(); } catch (e) {}
     });
   });
+
+  if (tpPlay) {
+    tpPlay.addEventListener("click", function () {
+      var player = activePlayer();
+      if (!player) { showAudioError(""); return; }
+      if (player.paused) {
+        var atClipEnd = clipMode && clipStart !== null && clipEnd !== null &&
+          player.currentTime >= clipEnd - 0.05;
+        if (atClipEnd) {
+          seekTrack(activeTrackId, clipStart, true);
+        } else {
+          player.playbackRate = playbackRate;
+          var p = player.play();
+          if (p && typeof p.catch === "function") {
+            p.catch(function () { showAudioError(player.getAttribute("src") || ""); });
+          }
+        }
+      } else {
+        player.pause();
+      }
+      updateTransportReadout();
+    });
+  }
+  if (tpReplay) {
+    tpReplay.addEventListener("click", function () {
+      if (clipStart !== null && activeTrackId) {
+        seekTrack(activeTrackId, clipStart, true);
+      } else if (selectedIssueId) {
+        playIssue(selectedIssueId, true);
+      }
+    });
+  }
+  function nudge(delta) {
+    var player = activePlayer();
+    if (!player) { return; }
+    var target = Math.max(0, (player.currentTime || 0) + delta);
+    if (isFinite(player.duration) && player.duration > 0) {
+      target = Math.min(player.duration, target);
+    }
+    seekTrack(activeTrackId, target, !player.paused);
+  }
+  if (tpBack) { tpBack.addEventListener("click", function () { nudge(-2); }); }
+  if (tpFwd) { tpFwd.addEventListener("click", function () { nudge(2); }); }
+  if (tpMode) {
+    tpMode.addEventListener("click", function () {
+      clipMode = !clipMode;
+      if (!clipMode) { clipEnd = null; }
+      updateModeButton();
+      updateTransportReadout();
+    });
+  }
+  if (tpRate) {
+    tpRate.addEventListener("change", function () {
+      playbackRate = parseFloat(tpRate.value) || 1;
+      writeStorage("readalign:rate", String(playbackRate));
+      var player = activePlayer();
+      if (player) { player.playbackRate = playbackRate; }
+    });
+  }
+  if (tpTrack) {
+    tpTrack.addEventListener("change", function () {
+      clipStart = null;
+      clipEnd = null;
+      seekTrack(tpTrack.value, 0, false);
+    });
+  }
+
+  // Scrubber pointer drag and keyboard seek
+  function seekFromScrubberEvent(ev) {
+    var player = activePlayer();
+    if (!player || !tpScrubber || !isFinite(player.duration) || player.duration <= 0) { return; }
+    var rect = tpScrubber.getBoundingClientRect();
+    var ratio = Math.min(1, Math.max(0, (ev.clientX - rect.left) / Math.max(1, rect.width)));
+    seekTrack(activeTrackId, ratio * player.duration, !player.paused);
+  }
+  if (tpScrubber) {
+    var dragging = false;
+    tpScrubber.addEventListener("pointerdown", function (ev) {
+      dragging = true;
+      try { tpScrubber.setPointerCapture(ev.pointerId); } catch (e) {}
+      seekFromScrubberEvent(ev);
+    });
+    tpScrubber.addEventListener("pointermove", function (ev) {
+      if (dragging) { seekFromScrubberEvent(ev); }
+    });
+    tpScrubber.addEventListener("pointerup", function () { dragging = false; });
+    tpScrubber.addEventListener("keydown", function (ev) {
+      if (ev.key === "ArrowLeft") { ev.preventDefault(); nudge(-2); }
+      else if (ev.key === "ArrowRight") { ev.preventDefault(); nudge(2); }
+    });
+  }
+
+  // Read-Along Preview rendering & live active sentence tracking
+  var raList = document.getElementById("readalong-list");
+  var raChapters = document.getElementById("ra-chapters");
+  var raAutoscroll = document.getElementById("ra-autoscroll");
+  var raByTrack = {};
+  var activeRaRow = null;
+
+  function renderReadAlong() {
+    if (!raList) { return; }
+    var sentences = DATA.sentences || [];
+    if (!sentences.length) {
+      var empty = document.createElement("div");
+      empty.className = "empty";
+      empty.textContent = "Sentence timings are not included in this report.";
+      raList.appendChild(empty);
+      return;
+    }
+    var issueCounts = {};
+    (DATA.issues || []).forEach(function (it) {
+      var key = (it.document || "") + "#" + (it.sentence_id || "");
+      issueCounts[key] = (issueCounts[key] || 0) + 1;
+    });
+    var container = document.createElement("div");
+    container.className = "ra-container";
+    var groups = [];
+    var groupMap = {};
+    sentences.forEach(function (s) {
+      var doc = s.document || "Document";
+      if (!groupMap[doc]) {
+        groupMap[doc] = { doc: doc, items: [] };
+        groups.push(groupMap[doc]);
+      }
+      groupMap[doc].items.push(s);
+    });
+    groups.forEach(function (grp, gIdx) {
+      var anchorId = "ra-doc-" + gIdx;
+      if (raChapters) {
+        var chapBtn = document.createElement("button");
+        chapBtn.type = "button";
+        chapBtn.className = "ra-chap-btn";
+        chapBtn.textContent = grp.doc + " (" + grp.items.length + ")";
+        chapBtn.addEventListener("click", function () {
+          var target = document.getElementById(anchorId);
+          if (target) {
+            try { target.scrollIntoView({ behavior: "smooth", block: "start" }); } catch (e) {}
+          }
+        });
+        raChapters.appendChild(chapBtn);
+      }
+      var head = document.createElement("div");
+      head.className = "ra-group-head";
+      head.id = anchorId;
+      var headName = document.createElement("span");
+      headName.textContent = grp.doc;
+      var headMeta = document.createElement("span");
+      headMeta.className = "ra-group-meta";
+      var firstClock = formatClock(grp.items[0].seek_time);
+      headMeta.textContent = grp.items.length + " sentences | starts " + firstClock;
+      head.appendChild(headName);
+      head.appendChild(headMeta);
+      container.appendChild(head);
+
+      grp.items.forEach(function (s) {
+        var row = document.createElement("div");
+        row.className = "ra-row";
+        row.dataset.track = String(s.track_index);
+        row.dataset.time = String(s.seek_time);
+        var tEl = document.createElement("span");
+        tEl.className = "ra-time";
+        tEl.textContent = formatClock(s.seek_time);
+        var txtEl = document.createElement("span");
+        txtEl.className = "ra-text";
+        txtEl.textContent = s.text || "";
+        row.appendChild(tEl);
+        row.appendChild(txtEl);
+        var cnt = issueCounts[(s.document || "") + "#" + (s.id || "")] || 0;
+        if (cnt > 0) {
+          var badge = document.createElement("span");
+          badge.className = "ra-badge";
+          badge.textContent = cnt + (cnt === 1 ? " issue" : " issues");
+          row.appendChild(badge);
+        }
+        row.addEventListener("click", function () {
+          clipStart = null;
+          clipEnd = null;
+          if (tpLabel) { tpLabel.textContent = (s.document || "") + "#" + (s.id || ""); }
+          seekTrack(String(s.track_index), Number(s.seek_time || 0), true);
+        });
+        container.appendChild(row);
+        var tid = String(s.track_index);
+        if (!raByTrack[tid]) { raByTrack[tid] = []; }
+        raByTrack[tid].push({
+          start: Number(s.seek_time || 0),
+          end: Number(s.seek_time || 0) + Math.max(0.05, Number(s.duration || 0)),
+          row: row
+        });
+      });
+    });
+    Object.keys(raByTrack).forEach(function (tid) {
+      raByTrack[tid].sort(function (a, b) { return a.start - b.start; });
+    });
+    raList.appendChild(container);
+  }
+  renderReadAlong();
+
+  function highlightActiveSentence(trackId, currentTime) {
+    var list = raByTrack[trackId];
+    if (!list || !list.length) { return; }
+    var lo = 0;
+    var hi = list.length - 1;
+    var found = -1;
+    while (lo <= hi) {
+      var mid = (lo + hi) >> 1;
+      if (list[mid].start <= currentTime) {
+        found = mid;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    var nextRow = found >= 0 && currentTime <= list[found].end + 0.25 ? list[found].row : null;
+    if (nextRow === activeRaRow) { return; }
+    if (activeRaRow) { activeRaRow.classList.remove("active-sentence"); }
+    activeRaRow = nextRow;
+    if (activeRaRow) {
+      activeRaRow.classList.add("active-sentence");
+      if (activeTab === "readalong" && raAutoscroll && raAutoscroll.checked) {
+        try { activeRaRow.scrollIntoView({ block: "center", behavior: "smooth" }); } catch (e) {}
+      }
+    }
+  }
+
+  function handlePlaybackTick(player, tid) {
+    if (tid !== activeTrackId) { return; }
+    if (clipMode && clipEnd !== null && !player.paused) {
+      var effectiveEnd = isFinite(player.duration) && player.duration > 0
+        ? Math.min(clipEnd, player.duration) : clipEnd;
+      if (player.currentTime >= effectiveEnd) {
+        player.pause();
+      }
+    }
+    updateTransportReadout();
+    highlightActiveSentence(tid, player.currentTime || 0);
+  }
+
+  Object.keys(players).forEach(function (tid) {
+    var player = players[tid];
+    player.addEventListener("timeupdate", function () { handlePlaybackTick(player, tid); });
+    player.addEventListener("loadedmetadata", updateTransportReadout);
+    player.addEventListener("play", updateTransportReadout);
+    player.addEventListener("pause", updateTransportReadout);
+    player.addEventListener("ended", updateTransportReadout);
+    player.addEventListener("error", function () {
+      showAudioError(player.getAttribute("src") || "");
+    });
+  });
+
+  function rafLoop() {
+    var player = activePlayer();
+    if (player && !player.paused) {
+      handlePlaybackTick(player, activeTrackId);
+    }
+    window.requestAnimationFrame(rafLoop);
+  }
+  if (typeof window.requestAnimationFrame === "function") {
+    window.requestAnimationFrame(rafLoop);
+  }
+
+  // Keyboard shortcuts
+  function isEditableTarget(target) {
+    if (!target) { return false; }
+    var tag = (target.tagName || "").toLowerCase();
+    return tag === "input" || tag === "textarea" || tag === "select" || target.isContentEditable;
+  }
+
+  document.addEventListener("keydown", function (ev) {
+    if (ev.key === "Escape") {
+      if (isEditableTarget(ev.target)) { ev.target.blur(); }
+      toggleShortcuts(false);
+      if (exportMenu) { exportMenu.classList.add("hidden"); }
+      return;
+    }
+    if (isEditableTarget(ev.target) || ev.ctrlKey || ev.metaKey || ev.altKey) { return; }
+    if (ev.key === "?") {
+      ev.preventDefault();
+      toggleShortcuts();
+      return;
+    }
+    if (ev.key === "/") {
+      if (searchInput) {
+        ev.preventDefault();
+        setTab("issues");
+        searchInput.focus();
+      }
+      return;
+    }
+    if (ev.key === "1") { setTab("issues"); return; }
+    if (ev.key === "2") { setTab("readalong"); return; }
+    if (ev.key === "[") { ev.preventDefault(); nudge(-2); return; }
+    if (ev.key === "]") { ev.preventDefault(); nudge(2); return; }
+    if (ev.key === " ") {
+      ev.preventDefault();
+      if (tpPlay) { tpPlay.click(); }
+      return;
+    }
+    if (activeTab !== "issues") { return; }
+    var vis = visibleIssueCards();
+    var idx = vis.findIndex(function (c) { return c.dataset.issueId === selectedIssueId; });
+    if (ev.key === "j" || ev.key === "J" || ev.key === "ArrowDown") {
+      ev.preventDefault();
+      if (!vis.length) { return; }
+      var nextCard = vis[Math.min(vis.length - 1, idx + 1)];
+      selectIssueCard(nextCard, true);
+      playIssue(nextCard.dataset.issueId || "", false);
+    } else if (ev.key === "k" || ev.key === "K" || ev.key === "ArrowUp") {
+      ev.preventDefault();
+      if (!vis.length) { return; }
+      var prevCard = vis[Math.max(0, idx <= 0 ? 0 : idx - 1)];
+      selectIssueCard(prevCard, true);
+      playIssue(prevCard.dataset.issueId || "", false);
+    } else if (ev.key === "Enter" || ev.key === "r" || ev.key === "R") {
+      if (selectedIssueId) {
+        ev.preventDefault();
+        playIssue(selectedIssueId, true);
+      }
+    } else if (ev.key === "p" || ev.key === "P") {
+      if (selectedIssueId) {
+        ev.preventDefault();
+        toggleStatus(selectedIssueId, "pickup");
+      }
+    } else if (ev.key === "d" || ev.key === "D") {
+      if (selectedIssueId) {
+        ev.preventDefault();
+        toggleStatus(selectedIssueId, "dismissed");
+      }
+    } else if (ev.key === "n" || ev.key === "N") {
+      var curCard = vis[idx];
+      if (curCard) {
+        ev.preventDefault();
+        var wrap = curCard.querySelector(".issue-note-wrap");
+        var inp = curCard.querySelector(".issue-note");
+        if (wrap) { wrap.classList.remove("hidden"); }
+        if (inp) { inp.focus(); }
+      }
+    }
+  });
+
+  updateTriageUI();
+  applyFilters();
+  if (issueCards.length) { selectIssueCard(issueCards[0], false); }
+  updateTransportReadout();
 })();
 """
 
 
-def _render_audio_dock(safe_sources: dict[int, str], track_names: dict[int, str]) -> str:
+def _render_audio_pool(safe_sources: dict[int, str]) -> str:
     if not safe_sources:
         return ""
-    rows = []
-    for index, uri in sorted(safe_sources.items()):
-        label = track_names.get(index) or f"Track {index}"
-        rows.append(
-            '<div class="audio-row">'
-            f'<span class="audio-label">{html.escape(label)}</span>'
-            f'<audio controls preload="metadata" data-track="{index}" '
-            f'src="{html.escape(uri, quote=True)}"></audio>'
-            "</div>"
-        )
-    return '<section class="audio-dock" aria-label="Audio players">' + "".join(rows) + "</section>"
+    tags = [
+        f'<audio preload="metadata" data-track="{index}" '
+        f'src="{html.escape(uri, quote=True)}"></audio>'
+        for index, uri in sorted(safe_sources.items())
+    ]
+    return '<div class="audio-pool" hidden>' + "".join(tags) + "</div>"
+
+
+def _render_issue_prose_html(issue: dict) -> str:
+    """Render full sentence context with inline diff highlights or a pause chip."""
+    kind = str(issue.get("kind", "") or "")
+    book_text = str(issue.get("book_text", "") or "")
+    spoken_text = str(issue.get("spoken_text", "") or "")
+    context = str(issue.get("context", "") or "")
+
+    if kind == "long_pause":
+        dur = float(issue.get("duration", 0.0) or 0.0)
+        chip = f'<span class="pause-chip">{dur:.2f}s pause</span>'
+        if "context_before" in issue or "context_after" in issue:
+            before = str(issue.get("context_before", "") or "")
+            after = str(issue.get("context_after", "") or "")
+            parts = []
+            if before:
+                parts.append(f'<span class="prose-ctx">{html.escape(before)}</span>')
+            parts.append(chip)
+            if after:
+                parts.append(f'<span class="prose-ctx">{html.escape(after)}</span>')
+            return " ".join(parts)
+        if context:
+            split_parts = _PAUSE_MARKER_RE.split(context, maxsplit=1)
+            if len(split_parts) == 2:
+                left = split_parts[0].strip()
+                right = split_parts[1].strip()
+                parts = []
+                if left:
+                    parts.append(f'<span class="prose-ctx">{html.escape(left)}</span>')
+                parts.append(chip)
+                if right:
+                    parts.append(f'<span class="prose-ctx">{html.escape(right)}</span>')
+                return " ".join(parts)
+            return f'<span class="prose-ctx">{html.escape(context)}</span> {chip}'
+        return chip
+
+    if "context_before" in issue or "context_after" in issue:
+        before = str(issue.get("context_before", "") or "")
+        after = str(issue.get("context_after", "") or "")
+        if kind == "omission" and book_text:
+            diff_core = f'<del class="diff-del">{html.escape(book_text)}</del>'
+        elif kind == "insertion" and spoken_text:
+            diff_core = f'<ins class="diff-ins">{html.escape(spoken_text)}</ins>'
+        else:
+            diff_core = _word_diff_html(book_text, spoken_text)
+        parts = []
+        if before:
+            parts.append(f'<span class="prose-ctx">{html.escape(before)}</span>')
+        if diff_core:
+            parts.append(diff_core)
+        if after:
+            parts.append(f'<span class="prose-ctx">{html.escape(after)}</span>')
+        return " ".join(parts) if parts else html.escape(context)
+
+    if book_text and context and book_text in context and len(book_text) < len(context):
+        pos = context.index(book_text)
+        before = context[:pos].strip()
+        after = context[pos + len(book_text) :].strip()
+        diff_core = _word_diff_html(book_text, spoken_text)
+        parts = []
+        if before:
+            parts.append(f'<span class="prose-ctx">{html.escape(before)}</span>')
+        if diff_core:
+            parts.append(diff_core)
+        if after:
+            parts.append(f'<span class="prose-ctx">{html.escape(after)}</span>')
+        return " ".join(parts)
+
+    if not book_text and spoken_text and context:
+        cleaned = _EXTRA_BEFORE_RE.sub("", context).strip()
+        ins_html = f'<ins class="diff-ins">{html.escape(spoken_text)}</ins>'
+        if cleaned and cleaned != spoken_text:
+            return f'{ins_html} <span class="prose-ctx">{html.escape(cleaned)}</span>'
+        return ins_html
+
+    diff_html = _word_diff_html(book_text, spoken_text)
+    if diff_html:
+        return diff_html
+    return html.escape(context) if context else ""
+
+
+def _triage_storage_key(title: str, generated: str, issues: list[dict]) -> str:
+    digest = hashlib.sha256()
+    digest.update(title.encode("utf-8"))
+    digest.update(b"|")
+    digest.update(generated.encode("utf-8"))
+    for issue in issues:
+        digest.update(b"|")
+        digest.update(str(issue.get("id", "")).encode("utf-8"))
+        digest.update(b":")
+        digest.update(str(issue.get("book_time", 0.0)).encode("utf-8"))
+    return f"readalign:triage:v1:{digest.hexdigest()[:12]}"
 
 
 def build_proof_html(
@@ -876,11 +2829,13 @@ def build_proof_html(
     audio_sources: dict[int, str] | None = None,
     track_time_offsets: dict[int, float] | None = None,
     trusted_file_uris: set[str] | None = None,
+    sentences: list[dict] | None = None,
 ) -> str:
-    """Build a self-contained, XSS-safe, dark-mode-aware HTML proofing report."""
+    """Build a self-contained, XSS-safe Editorial Studio HTML proofing workbench."""
     metrics = report_metrics(report)
     page_title = title or report.get("input", {}).get("title") or "readalign Proofing Report"
     generated = str(report.get("generated", "") or "")
+    sentence_list = list(sentences or [])
 
     safe_sources: dict[int, str] = {}
     for index, uri in (audio_sources or {}).items():
@@ -889,17 +2844,25 @@ def build_proof_html(
             safe_sources[int(index)] = checked
 
     track_names: dict[int, str] = {}
-    for issue in issues:
-        idx = issue.get("track_index")
-        name = issue.get("audio_file")
+    for item in (*issues, *sentence_list):
+        idx = item.get("track_index")
+        name = item.get("audio_file")
         if idx is not None and name and int(idx) not in track_names:
             track_names[int(idx)] = str(name)
 
+    offsets = track_time_offsets or {}
     flag_counts: Counter[str] = Counter()
+    unique_docs: list[str] = []
+    low_asr_total = 0
     for issue in issues:
         flags = issue.get("flags") or [issue.get("kind", "issue")]
         for flag in dict.fromkeys(str(value) for value in flags if value):
             flag_counts[flag] += 1
+        doc = str(issue.get("document", "") or "")
+        if doc and doc not in unique_docs:
+            unique_docs.append(doc)
+        if issue.get("low_asr_confidence"):
+            low_asr_total += 1
 
     filter_buttons = [
         f'<button type="button" class="filter-btn active" data-filter="all">'
@@ -913,60 +2876,187 @@ def build_proof_html(
             f"{html.escape(label)} ({count})</button>"
         )
 
-    cards: list[str] = []
-    for issue in issues:
-        flags = [str(value) for value in (issue.get("flags") or [issue.get("kind", "issue")])]
-        flag_attr = html.escape(" ".join(dict.fromkeys(flags)), quote=True)
-        badges = [
-            f'<span class="badge">{html.escape(_KIND_LABELS.get(flag, flag))}</span>'
-            for flag in dict.fromkeys(flags)
+    doc_select_html = ""
+    if len(unique_docs) > 1:
+        doc_opts = ['<option value="all">All documents</option>'] + [
+            f'<option value="{html.escape(doc, quote=True)}">{html.escape(doc)}</option>'
+            for doc in unique_docs
         ]
-        if issue.get("id"):
-            badges.insert(0, f'<span class="badge">{html.escape(str(issue["id"]))}</span>')
+        doc_select_html = (
+            '<select id="doc-filter" class="doc-select" aria-label="Filter by document">'
+            + "".join(doc_opts)
+            + "</select>"
+        )
 
-        loc_parts = [str(issue.get("document", "")), str(issue.get("sentence_id", ""))]
-        location = "#".join(part for part in loc_parts if part)
-        if location:
-            badges.append(f'<span class="badge">{html.escape(location)}</span>')
+    low_asr_hidden = "" if low_asr_total > 0 else " hidden"
+    low_asr_toggle_html = (
+        f'<label class="toggle-chip{low_asr_hidden}">'
+        '<input type="checkbox" id="hide-low-asr"> '
+        f"Hide low-ASR noise ({low_asr_total})</label>"
+    )
 
-        if "drift" in issue:
-            badges.append(f'<span class="badge">drift {float(issue["drift"]):.2f}s</span>')
-        if "confidence" in issue:
-            badges.append(f'<span class="badge">conf {float(issue["confidence"]):.0%}</span>')
-        if issue.get("kind") == "long_pause":
-            badges.append(f'<span class="badge">{float(issue.get("duration", 0.0)):.2f}s</span>')
-
+    multi_track = len(safe_sources) > 1 or len(track_names) > 1
+    rows_html: list[str] = []
+    client_issues: list[dict] = []
+    for idx, issue in enumerate(issues):
+        issue_id = str(issue.get("id") or f"I-{idx + 1:04d}")
+        kind = str(issue.get("kind") or "issue")
+        flags = [str(value) for value in (issue.get("flags") or [kind])]
+        flag_attr = html.escape(" ".join(dict.fromkeys(flags)), quote=True)
+        doc = str(issue.get("document", "") or "")
+        sent_id = str(issue.get("sentence_id", "") or "")
+        location = "#".join(part for part in (doc, sent_id) if part)
         track_idx = int(issue.get("track_index", 0) or 0)
         track_time = max(0.0, float(issue.get("track_time", 0.0) or 0.0))
-        seek_time = max(0.0, track_time + float((track_time_offsets or {}).get(track_idx, 0.0)))
-        time_label = format_clock(seek_time)
-        audio_file = str(issue.get("audio_file", ""))
-        seek_label = time_label + (f" ({audio_file})" if audio_file else "")
+        seek_time = max(0.0, track_time + float(offsets.get(track_idx, 0.0)))
+        duration = max(0.0, float(issue.get("duration", 0.0) or 0.0))
+        audio_file = str(issue.get("audio_file", "") or "")
+        low_asr = bool(issue.get("low_asr_confidence"))
+
+        micro_label = _KIND_MICRO_LABELS.get(kind, kind.upper())
+        if kind == "long_pause":
+            micro_label = f"PAUSE {duration:.2f}s"
+
+        meta_parts: list[str] = []
+        if location:
+            meta_parts.append(f"<span>{html.escape(location)}</span>")
+        if "drift" in issue:
+            meta_parts.append(f'<span>drift {float(issue["drift"]):.2f}s</span>')
+        if "confidence" in issue:
+            meta_parts.append(f'<span>conf {float(issue["confidence"]):.0%}</span>')
+        if issue.get("asr_confidence") is not None:
+            meta_parts.append(f'<span>asr {float(issue["asr_confidence"]):.0%}</span>')
+        if low_asr:
+            meta_parts.append(
+                '<span class="low-asr-tag" title="ASR word probability below threshold">'
+                "Low ASR conf.</span>"
+            )
+        if multi_track and audio_file:
+            meta_parts.append(f"<span>{html.escape(audio_file)}</span>")
+
+        prose_html = _render_issue_prose_html(issue)
+        esc_id = html.escape(issue_id, quote=True)
+        esc_kind = html.escape(kind, quote=True)
+        esc_doc = html.escape(doc, quote=True)
         seek_btn = (
             f'<button type="button" class="seek-btn" data-track="{track_idx}" '
-            f'data-time="{seek_time:.3f}">&#9654; {html.escape(seek_label)}</button>'
+            f'data-time="{seek_time:.3f}" data-duration="{duration:.3f}" '
+            f'data-issue-id="{esc_id}">&#9654; {html.escape(format_clock(seek_time))}</button>'
         )
-
-        diff_html = _word_diff_html(
-            str(issue.get("book_text", "")), str(issue.get("spoken_text", ""))
-        )
-        context = str(issue.get("context", "") or "")
-        ctx_html = (
-            f'<div class="ctx">{html.escape(context)}</div>'
-            if context and context != str(issue.get("book_text", ""))
-            else ""
-        )
-        cards.append(
-            f'<article class="issue" data-flags="{flag_attr}">'
-            f'<div class="issue-head">{"".join(badges)}{seek_btn}</div>'
-            f'<div class="diff">{diff_html}</div>'
-            f"{ctx_html}"
+        rows_html.append(
+            f'<article class="issue" data-issue-id="{esc_id}" data-kind="{esc_kind}" '
+            f'data-flags="{flag_attr}" data-doc="{esc_doc}" '
+            f'data-low-asr="{"true" if low_asr else "false"}" '
+            f'data-track="{track_idx}" data-time="{seek_time:.3f}" '
+            f'data-duration="{duration:.3f}" data-triage="open">'
+            f'<div class="issue-left">{seek_btn}'
+            f'<div class="issue-id-row">'
+            f'<span class="issue-id">{html.escape(issue_id)}</span>'
+            f'<span class="micro-kind micro-{esc_kind}">{html.escape(micro_label)}</span>'
+            "</div></div>"
+            f'<div class="issue-center">'
+            f'<div class="issue-prose">{prose_html}</div>'
+            f'<div class="issue-meta">{"".join(meta_parts)}</div>'
+            f'<div class="issue-note-wrap hidden">'
+            f'<input type="text" class="issue-note" data-issue-id="{esc_id}" '
+            'placeholder="Add pickup note..." aria-label="Pickup note">'
+            "</div></div>"
+            '<div class="issue-actions">'
+            f'<button type="button" class="act-btn" data-action="pickup" '
+            f'data-issue-id="{esc_id}" title="Mark as pickup (P)">Pickup</button>'
+            f'<button type="button" class="act-btn" data-action="dismiss" '
+            f'data-issue-id="{esc_id}" title="Dismiss issue (D)">Dismiss</button>'
+            f'<button type="button" class="act-btn" data-action="note" '
+            f'data-issue-id="{esc_id}" title="Toggle note (N)">Note</button>'
+            "</div>"
             "</article>"
         )
+        client_issues.append(
+            {
+                "id": issue_id,
+                "kind": kind,
+                "document": doc,
+                "sentence_id": sent_id,
+                "track_index": track_idx,
+                "audio_file": audio_file,
+                "book_time": round(float(issue.get("book_time", 0.0) or 0.0), 3),
+                "track_time": round(track_time, 3),
+                "seek_time": round(seek_time, 3),
+                "duration": round(duration, 3),
+                "book_text": str(issue.get("book_text", "") or ""),
+                "spoken_text": str(issue.get("spoken_text", "") or ""),
+                "context": str(issue.get("context", "") or ""),
+                "asr_confidence": issue.get("asr_confidence"),
+                "low_asr_confidence": low_asr,
+            }
+        )
 
-    body_list = "".join(cards) if cards else '<div class="empty">No flagged issues found.</div>'
-    drift_status = "within threshold" if metrics["within_threshold"] else "over threshold"
-    meta_html = f'<div class="meta">Generated {html.escape(generated)}</div>' if generated else ""
+    client_sentences: list[dict] = []
+    for sent in sentence_list:
+        t_idx = int(sent.get("track_index", 0) or 0)
+        t_time = max(0.0, float(sent.get("track_time", 0.0) or 0.0))
+        s_seek = max(0.0, t_time + float(offsets.get(t_idx, 0.0)))
+        client_sentences.append(
+            {
+                "id": str(sent.get("id", "")),
+                "document": str(sent.get("document", "")),
+                "doc_index": int(sent.get("doc_index", 0) or 0),
+                "text": str(sent.get("text", "")),
+                "track_index": t_idx,
+                "audio_file": str(sent.get("audio_file", "")),
+                "book_time": round(float(sent.get("book_time", 0.0) or 0.0), 3),
+                "track_time": round(t_time, 3),
+                "seek_time": round(s_seek, 3),
+                "duration": round(max(0.0, float(sent.get("duration", 0.0) or 0.0)), 3),
+            }
+        )
+
+    default_tab = "readalong" if (not issues and client_sentences) else "issues"
+    issues_tab_cls = "seg-tab active" if default_tab == "issues" else "seg-tab"
+    ra_tab_cls = "seg-tab active" if default_tab == "readalong" else "seg-tab"
+    issues_view_cls = "" if default_tab == "issues" else " hidden"
+    ra_view_cls = "" if default_tab == "readalong" else " hidden"
+
+    track_options = [
+        f'<option value="{idx}">{html.escape(track_names.get(idx) or f"Track {idx}")}</option>'
+        for idx in sorted(safe_sources)
+    ]
+    track_select_html = (
+        '<select id="tp-track" class="track-select" aria-label="Audio track">'
+        + "".join(track_options)
+        + "</select>"
+        if len(safe_sources) > 1
+        else ""
+    )
+
+    body_list = (
+        '<div class="issue-list">' + "".join(rows_html) + "</div>"
+        if rows_html
+        else '<div class="empty">No flagged issues found.</div>'
+    )
+    drift_cls = "metric-ok" if metrics["within_threshold"] else "metric-warn"
+    drift_status = "within" if metrics["within_threshold"] else "over"
+    generated_html = (
+        f'<div class="generated-meta">Generated {html.escape(generated)}</div>'
+        if generated
+        else ""
+    )
+
+    state_payload = {
+        "meta": {
+            "title": page_title,
+            "generated": generated,
+            "default_tab": default_tab,
+            "storage_key": _triage_storage_key(page_title, generated, client_issues),
+        },
+        "tracks": [
+            {"index": idx, "label": track_names.get(idx) or f"Track {idx}", "uri": uri}
+            for idx, uri in sorted(safe_sources.items())
+        ],
+        "issues": client_issues,
+        "sentences": client_sentences,
+        "kindColors": _KIND_COLORS,
+    }
 
     return (
         "<!doctype html>\n"
@@ -978,30 +3068,136 @@ def build_proof_html(
         f"<style>{_CSS}</style>\n"
         "</head>\n"
         "<body>\n"
-        "<main>\n"
-        f"<header><h1>{html.escape(page_title)}</h1>{meta_html}</header>\n"
-        '<section class="metrics" aria-label="Summary metrics">'
-        '<div class="metric"><div class="label">Coverage</div>'
-        f'<div class="value">{metrics["coverage_rate"]:.1%}</div>'
-        f'<div class="sub">{metrics["aligned"]}/{metrics["sentences"]} sentences</div></div>'
-        '<div class="metric"><div class="label">Token Match</div>'
-        f'<div class="value">{metrics["token_match_rate"]:.1%}</div>'
-        f'<div class="sub">{metrics["interpolated"]} interpolated</div></div>'
-        '<div class="metric"><div class="label">Drift (Max / P95)</div>'
-        f'<div class="value">{metrics["max_drift"]:.2f}s / {metrics["p95_drift"]:.2f}s</div>'
-        f'<div class="sub">{drift_status} ({metrics["drift_threshold"]:.2f}s)</div></div>'
-        '<div class="metric"><div class="label">Flagged Items</div>'
-        f'<div class="value">{len(issues)}</div>'
-        f'<div class="sub">{metrics["low_confidence"]} low conf, '
-        f'{metrics["unaligned_regions"]} unaligned</div></div>'
-        "</section>\n"
-        f"{_render_audio_dock(safe_sources, track_names)}\n"
-        '<div class="controls">'
-        f"{''.join(filter_buttons)}"
-        '<input id="search-input" class="search" type="search" placeholder="Filter text...">'
+        '<header class="studio-header">\n'
+        '<div class="header-inner">\n'
+        '<div class="header-row">\n'
+        f'<div class="title-group"><h1>{html.escape(page_title)}</h1>{generated_html}</div>\n'
+        '<div class="header-controls">\n'
+        '<div class="seg-tabs" role="tablist" aria-label="Workbench view">'
+        f'<button type="button" class="{issues_tab_cls}" role="tab" '
+        f'aria-selected="{"true" if default_tab == "issues" else "false"}" '
+        f'data-tab="issues">Issues ({len(issues)})</button>'
+        f'<button type="button" class="{ra_tab_cls}" role="tab" '
+        f'aria-selected="{"true" if default_tab == "readalong" else "false"}" '
+        f'data-tab="readalong">Read-Along ({len(client_sentences)})</button>'
+        "</div>\n"
+        '<div class="export-wrap">'
+        '<button type="button" class="hdr-btn" data-action="toggle-export">'
+        'Export Pickups <span class="count-pill" id="export-pickup-badge">0</span></button>'
+        '<div class="export-menu hidden" id="export-menu" role="menu">'
+        '<button type="button" class="export-item" data-export="md">'
+        '<span>Confirmed Pickups</span><span class="export-ext">.md</span></button>'
+        '<button type="button" class="export-item" data-export="csv">'
+        '<span>Confirmed Pickups</span><span class="export-ext">.csv</span></button>'
+        '<button type="button" class="export-item" data-export="reaper">'
+        '<span>Reaper Markers</span><span class="export-ext">.csv</span></button>'
+        "</div></div>\n"
+        '<button type="button" class="hdr-btn" data-action="toggle-shortcuts" '
+        'title="Keyboard shortcuts (?)">?</button>\n'
+        '<button type="button" class="hdr-btn" data-action="toggle-theme" '
+        'title="Switch light/dark theme">Dark</button>\n'
+        "</div>\n"
+        "</div>\n"
+        '<div class="metric-bar" aria-label="Summary metrics">\n'
+        '<span class="metric-seg"><span class="metric-k">Coverage</span>'
+        f'<span class="metric-v">{metrics["coverage_rate"]:.1%}</span>'
+        f'<span>({metrics["aligned"]}/{metrics["sentences"]})</span></span>\n'
+        '<span class="metric-seg"><span class="metric-k">Token Match</span>'
+        f'<span class="metric-v">{metrics["token_match_rate"]:.1%}</span>'
+        f'<span>({metrics["interpolated"]} interp.)</span></span>\n'
+        '<span class="metric-seg"><span class="metric-k">Drift</span>'
+        f'<span class="metric-v {drift_cls}">{metrics["max_drift"]:.2f}s max / '
+        f'{metrics["p95_drift"]:.2f}s p95</span>'
+        f'<span>({drift_status} {metrics["drift_threshold"]:.2f}s)</span></span>\n'
+        '<span class="metric-seg"><span class="metric-k">Issues</span>'
+        f'<span class="metric-v">{len(issues)}</span>'
+        '<span>(<span id="triage-pickup-count">0</span> pickup / '
+        '<span id="triage-dismissed-count">0</span> dismissed / '
+        f'<span id="triage-open-count">{len(issues)}</span> open)</span></span>\n'
+        "</div>\n"
+        "</div>\n"
+        "</header>\n"
+        '<main class="workspace">\n'
+        f'<section id="view-issues" class="{issues_view_cls.strip()}">\n'
+        '<div class="toolbar">\n'
+        f'<div class="filter-group">{"".join(filter_buttons)}</div>\n'
+        '<span class="toolbar-sep" aria-hidden="true"></span>\n'
+        '<div class="filter-group">'
+        '<button type="button" class="triage-btn active" data-triage-filter="all">All</button>'
+        '<button type="button" class="triage-btn" data-triage-filter="open">Open</button>'
+        '<button type="button" class="triage-btn" data-triage-filter="pickup">Pickup</button>'
+        '<button type="button" class="triage-btn" data-triage-filter="dismissed">'
+        "Dismissed</button>"
+        "</div>\n"
+        f"{low_asr_toggle_html}\n"
+        f"{doc_select_html}\n"
+        '<input id="search-input" class="search" type="search" placeholder="Search... (/)">\n'
         "</div>\n"
         f'<section id="issues">{body_list}</section>\n'
+        "</section>\n"
+        f'<section id="view-readalong" class="{ra_view_cls.strip()}">\n'
+        '<div class="toolbar">'
+        '<div id="ra-chapters" class="ra-chapters"></div>'
+        '<label class="toggle-chip">'
+        '<input type="checkbox" id="ra-autoscroll" checked> Auto-scroll</label>'
+        "</div>\n"
+        '<div id="readalong-list"></div>\n'
+        "</section>\n"
         "</main>\n"
+        f"{_render_audio_pool(safe_sources)}\n"
+        '<div class="shortcuts-popover hidden" id="shortcuts-popover" role="dialog" '
+        'aria-label="Keyboard shortcuts">\n'
+        '<h2><span>Keyboard Shortcuts</span>'
+        '<button type="button" class="act-btn" id="shortcuts-close">Close</button></h2>\n'
+        '<div class="shortcut-row"><span>Play / Pause</span><kbd>Space</kbd></div>\n'
+        '<div class="shortcut-row"><span>Next / Prev issue</span><span><kbd>J</kbd> / '
+        "<kbd>K</kbd></span></div>\n"
+        '<div class="shortcut-row"><span>Replay clip</span><kbd>R</kbd></div>\n'
+        '<div class="shortcut-row"><span>Toggle Pickup / Dismiss</span><span><kbd>P</kbd> / '
+        "<kbd>D</kbd></span></div>\n"
+        '<div class="shortcut-row"><span>Edit note</span><kbd>N</kbd></div>\n'
+        '<div class="shortcut-row"><span>Nudge -2s / +2s</span><span><kbd>[</kbd> / '
+        "<kbd>]</kbd></span></div>\n"
+        '<div class="shortcut-row"><span>Search issues</span><kbd>/</kbd></div>\n'
+        '<div class="shortcut-row"><span>Switch tabs</span><span><kbd>1</kbd> / '
+        "<kbd>2</kbd></span></div>\n"
+        "</div>\n"
+        '<footer class="transport-bar" aria-label="Audio transport">\n'
+        '<div class="transport-error hidden" id="transport-error" role="alert">'
+        '<span id="transport-error-msg"></span>'
+        '<button type="button" class="act-btn" id="transport-error-dismiss">Dismiss</button>'
+        "</div>\n"
+        '<div class="transport-inner">\n'
+        '<button type="button" class="tp-btn primary" id="tp-play">Play</button>\n'
+        '<button type="button" class="tp-btn" id="tp-replay" title="Replay clip (R)">'
+        "Replay</button>\n"
+        '<button type="button" class="tp-btn" id="tp-back" title="Back 2s ([)">-2s</button>\n'
+        '<button type="button" class="tp-btn" id="tp-fwd" title="Forward 2s (])">+2s</button>\n'
+        '<button type="button" class="tp-btn clip-on" id="tp-mode" '
+        'title="Auto-pause after clip window">Clip</button>\n'
+        '<div class="scrubber-col">'
+        '<div class="scrubber-meta">'
+        '<span class="tp-label" id="tp-label">Ready</span>'
+        '<span class="tp-time" id="tp-time">0:00:00.000 / 0:00:00.000</span>'
+        "</div>"
+        '<div class="scrubber" id="tp-scrubber" role="slider" tabindex="0" '
+        'aria-label="Audio position" aria-valuemin="0" aria-valuenow="0" aria-valuemax="0">'
+        '<div class="scrubber-clip hidden" id="tp-clip-band"></div>'
+        '<div class="scrubber-fill" id="tp-fill"></div>'
+        '<div class="scrubber-thumb" id="tp-thumb"></div>'
+        "</div></div>\n"
+        '<select id="tp-rate" class="rate-select" aria-label="Playback speed">'
+        '<option value="0.75">0.75x</option>'
+        '<option value="1" selected>1x</option>'
+        '<option value="1.25">1.25x</option>'
+        '<option value="1.5">1.5x</option>'
+        '<option value="2">2x</option>'
+        "</select>\n"
+        f"{track_select_html}\n"
+        "</div>\n"
+        "</footer>\n"
+        '<script id="readalign-data" type="application/json">'
+        f"{_json_for_script(state_payload)}</script>\n"
         f"<script>{_JS}</script>\n"
         "</body>\n"
         "</html>\n"
@@ -1020,26 +3216,36 @@ def write_proof_report(
     audio_sources: dict[int, str] | None = None,
 ) -> str:
     """Write the interactive HTML proofing report for an alignment result atomically."""
+    doc_hrefs = {idx: doc.href for idx, doc in enumerate(package.docs)}
     issues = _collect_report_issues(
         package, result, tracks, asr_words, report, drift_threshold=drift_threshold
     )
+    sentences = _collect_readalong_sentences(result, tracks, doc_hrefs)
+
     resolved_audio: dict[int, str]
     track_time_offsets: dict[int, float] | None = None
     trusted_file_uris: set[str] | None = None
     if audio_sources is None:
         base_dir = os.path.dirname(os.path.abspath(path))
         resolved_audio = {}
-        track_time_offsets = {}
         trusted_file_uris = set()
         for track in tracks:
             uri = local_audio_uri(track.source, base_dir)
             resolved_audio[track.index] = uri
             if uri.lower().startswith("file:"):
                 trusted_file_uris.add(uri)
-            if track.source_offset > 0:
-                track_time_offsets[track.index] = track.source_offset
     else:
         resolved_audio = audio_sources
+        # Explicit audio sources target split segment files (0-based), while issue and
+        # sentence track_time already include track.source_offset.
+        neg_offsets = {
+            track.index: -float(track.source_offset)
+            for track in tracks
+            if float(track.source_offset) > 0
+        }
+        if neg_offsets:
+            track_time_offsets = neg_offsets
+
     page = build_proof_html(
         report,
         issues,
@@ -1047,6 +3253,7 @@ def write_proof_report(
         audio_sources=resolved_audio,
         track_time_offsets=track_time_offsets,
         trusted_file_uris=trusted_file_uris,
+        sentences=sentences,
     )
     ensure_directory(os.path.dirname(os.path.abspath(path)), "proof report directory")
     write_text(path, page)
@@ -1078,6 +3285,26 @@ def _fallback_report(analysis: dict) -> dict:
     }
 
 
+def _needs_legacy_source_offset(analysis: dict, track: dict, src_offset: float) -> bool:
+    """Detect legacy analysis dicts whose track_time omitted track.source_offset."""
+    idx = int(track["index"])
+    t_offset = float(track.get("offset", 0.0) or 0.0)
+    track_issues = [
+        item for item in analysis.get("issues", []) if int(item.get("track_index", -1)) == idx
+    ]
+    if not track_issues:
+        return False
+    for item in track_issues:
+        if "source_offset" in item:
+            return False
+        b_time = float(item.get("book_time", 0.0) or 0.0)
+        t_time = float(item.get("track_time", 0.0) or 0.0)
+        seg_time = max(0.0, b_time - t_offset)
+        if abs(t_time - (seg_time + src_offset)) < 0.05:
+            return False
+    return True
+
+
 def write_proof_bundle(
     out_dir: str,
     analysis: dict,
@@ -1085,6 +3312,7 @@ def write_proof_bundle(
     report: dict | None = None,
     daw: str = "reaper",
     audio_sources: dict[int, str] | None = None,
+    sentences: list[dict] | None = None,
 ) -> dict[str, str]:
     """Atomically write JSON, Markdown, CSV, DAW marker, and HTML proofing artifacts."""
     daw_key = _normalize_daw(daw)
@@ -1119,13 +3347,14 @@ def write_proof_bundle(
                 if uri.lower().startswith("file:"):
                     trusted_file_uris.add(uri)
                 src_offset = float(track.get("source_offset", 0.0) or 0.0)
-                if src_offset > 0:
+                if src_offset > 0 and _needs_legacy_source_offset(analysis, track, src_offset):
                     track_time_offsets[idx] = src_offset
             elif track.get("href"):
                 resolved_audio[idx] = str(track["href"])
     else:
         resolved_audio = audio_sources
 
+    resolved_sentences = sentences if sentences is not None else analysis.get("sentences")
     write_text(json_path, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
     write_text(md_path, export_pickups_markdown(analysis))
     write_text(csv_path, export_pickups_csv(analysis))
@@ -1136,8 +3365,9 @@ def write_proof_bundle(
             report if report is not None else _fallback_report(analysis),
             analysis.get("issues", []),
             audio_sources=resolved_audio,
-            track_time_offsets=track_time_offsets,
+            track_time_offsets=track_time_offsets or None,
             trusted_file_uris=trusted_file_uris,
+            sentences=resolved_sentences,
         ),
     )
 
