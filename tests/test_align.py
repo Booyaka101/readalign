@@ -171,3 +171,138 @@ def test_enforce_monotonic_without_drift_repairs_refined_bounds(tmp_path):
     assert all(entry.drift == 0.0 and not entry.clamped for entry in timed)
     clips = continuous_clips(timed, tracks)
     assert len(clips) == 3
+
+
+def test_load_chapter_map_validates_entries(tmp_path):
+    import json
+
+    from readalign.align import load_chapter_map
+    from readalign.errors import InputError
+
+    valid_list = tmp_path / "map.json"
+    valid_list.write_text(
+        json.dumps([
+            {"document": "chapter1.xhtml", "audio": "part001.mp3"},
+            {"document": "chapter2.xhtml", "track": 2, "start": 5, "end": 45.5},
+            {"document": "front*.xhtml", "skip": True},
+        ]),
+        encoding="utf-8",
+    )
+    rules = load_chapter_map(str(valid_list))
+    assert len(rules) == 3
+    assert rules[1]["start"] == 5.0
+    assert rules[1]["end"] == 45.5
+    assert rules[2]["skip"] is True
+
+    wrapped = tmp_path / "wrapped.json"
+    wrapped.write_text(
+        json.dumps({"chapters": [{"doc_index": 0, "audio": 1}]}), encoding="utf-8"
+    )
+    assert load_chapter_map(str(wrapped)) == [{"doc_index": 0, "skip": False, "audio": 1}]
+
+    bad_cases = [
+        {"document": "ch1.xhtml", "audio": "a.mp3", "start": 10, "end": 5},
+        {"document": "ch1.xhtml", "audio": "a.mp3", "start": -1},
+        {"document": "ch1.xhtml", "audio": "a.mp3", "end": 0},
+        {"document": "ch1.xhtml"},
+        {"audio": "a.mp3"},
+        {"document": "ch1.xhtml", "track": True},
+        {"document": "ch1.xhtml", "skip": "yes"},
+    ]
+    for idx, bad in enumerate(bad_cases):
+        bad_file = tmp_path / f"bad-{idx}.json"
+        bad_file.write_text(json.dumps([bad]), encoding="utf-8")
+        with pytest.raises(InputError):
+            load_chapter_map(str(bad_file))
+
+    with pytest.raises(InputError):
+        load_chapter_map(str(tmp_path / "missing.json"))
+
+
+def test_align_with_chapter_map_pins_tracks_and_skips_docs(tmp_path):
+    chapters = [
+        ("Front", "<p>Unnarrated copyright notice page.</p>"),
+        ("One", "<p>The ship left the harbour at dawn. Nobody on the quay waved.</p>"),
+        ("Two", "<p>The ship left the harbour at dawn. Ice formed along the deck.</p>"),
+    ]
+    package, sentences = book(tmp_path, "mapped.epub", chapters=chapters)
+    doc_hrefs = {index: doc.href for index, doc in enumerate(package.docs)}
+    doc1 = [s for s in sentences if s.doc_index == 1]
+    doc2 = [s for s in sentences if s.doc_index == 2]
+
+    # Put doc1 audio in track 1 (0..30s) and doc2 audio in track 2 (30..60s).
+    words = speak(doc1, start=1.0) + speak(doc2, start=31.0)
+    tracks = make_tracks([30.0, 30.0])
+    chapter_map = [
+        {"document": "chapter1.xhtml", "skip": True},
+        {"document": "chapter2.xhtml", "audio": "part001.mp3"},
+        {"document": "chapter3.xhtml", "track": 2},
+    ]
+    result = align(
+        sentences, words, tracks, chapter_map=chapter_map, doc_hrefs=doc_hrefs, log=lambda *_: None
+    )
+    assert all(s.doc_index == 0 for s in result.skipped)
+    for entry in result.timed:
+        if entry.sentence.doc_index == 1:
+            assert entry.track_index == 1
+        elif entry.sentence.doc_index == 2:
+            assert entry.track_index == 2
+
+
+def test_align_with_chapter_map_window_and_unmapped_remaining(tmp_path):
+    chapters = [
+        ("One", "<p>Alpha one alpha two alpha three.</p>"),
+        ("Two", "<p>Beta one beta two beta three.</p>"),
+    ]
+    package, sentences = book(tmp_path, "window.epub", chapters=chapters)
+    doc_hrefs = {index: doc.href for index, doc in enumerate(package.docs)}
+    doc0 = [s for s in sentences if s.doc_index == 0]
+    doc1 = [s for s in sentences if s.doc_index == 1]
+    # Duplicate doc0 text inside 0..10s, real doc0 in 10..20s, unmapped doc1 in 20..30s.
+    words = speak(doc0, start=0.5) + speak(doc0, start=10.5) + speak(doc1, start=20.5)
+    tracks = make_tracks([40.0])
+    chapter_map = [{"document": "chapter1.xhtml", "track": 1, "start": 10.0, "end": 20.0}]
+    logs = []
+    result = align(
+        sentences, words, tracks, chapter_map=chapter_map, doc_hrefs=doc_hrefs, log=logs.append
+    )
+    by_doc = {entry.sentence.doc_index: entry for entry in result.timed}
+    assert by_doc[0].start >= 10.0
+    assert by_doc[1].start >= 20.0
+
+
+def test_align_with_chapter_map_warns_when_out_of_order(tmp_path):
+    chapters = [
+        ("One", "<p>First chapter spoken early here.</p>"),
+        ("Two", "<p>Second chapter spoken later here.</p>"),
+    ]
+    package, sentences = book(tmp_path, "ooo.epub", chapters=chapters)
+    doc_hrefs = {index: doc.href for index, doc in enumerate(package.docs)}
+    doc0 = [s for s in sentences if s.doc_index == 0]
+    doc1 = [s for s in sentences if s.doc_index == 1]
+    words = speak(doc1, start=1.0) + speak(doc0, start=21.0)
+    tracks = make_tracks([20.0, 20.0])
+    chapter_map = [
+        {"document": "chapter1.xhtml", "track": 2},
+        {"document": "chapter2.xhtml", "track": 1},
+    ]
+    logs = []
+    result = align(
+        sentences, words, tracks, chapter_map=chapter_map, doc_hrefs=doc_hrefs, log=logs.append
+    )
+    assert any("warning:" in line and "earlier than" in line for line in logs)
+    assert result.timed
+
+
+def test_align_with_chapter_map_missing_audio_raises(tmp_path):
+    package, sentences = book(tmp_path, "missing_audio.epub")
+    doc_hrefs = {index: doc.href for index, doc in enumerate(package.docs)}
+    with pytest.raises(AlignmentError, match="missing audio"):
+        align(
+            sentences,
+            speak(sentences),
+            make_tracks([60.0]),
+            chapter_map=[{"document": "chapter1.xhtml", "audio": "nope.mp3"}],
+            doc_hrefs=doc_hrefs,
+            log=lambda *_: None,
+        )

@@ -11,13 +11,19 @@ from __future__ import annotations
 
 import bisect
 import difflib
+import fnmatch
+import json
+import math
+import os
+import posixpath
 from collections import defaultdict
 from dataclasses import dataclass, field
+from urllib.parse import unquote
 
 from .asr import Word
 from .audio import AudioTrack
 from .epub import Sentence
-from .errors import AlignmentError
+from .errors import AlignmentError, InputError
 from .textnorm import tokenize_words
 
 #: n-gram lengths tried when pinning two regions together, longest (most reliable) first.
@@ -197,22 +203,204 @@ def _excerpt(raw: list[str], start: int, end: int, limit: int = 12) -> str:
     return " ".join(words[:limit]) + " ..."
 
 
-def align(
+def _is_finite_number(value: object) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def load_chapter_map(path: str) -> list[dict]:
+    """Load and validate a JSON chapter map pinning documents to audio tracks or windows."""
+    if not os.path.exists(path):
+        raise InputError(f"chapter map not found: {path}")
+    if os.path.isdir(path):
+        raise InputError(f"chapter map points at a directory: {path}")
+    try:
+        with open(path, encoding="utf-8") as handle:
+            raw = json.load(handle)
+    except OSError as exc:
+        raise InputError(f"cannot read chapter map {path}: {exc}") from exc
+    except json.JSONDecodeError as exc:
+        raise InputError(f"chapter map {path} is not valid JSON: {exc}") from exc
+
+    if isinstance(raw, list):
+        entries = raw
+    elif isinstance(raw, dict) and isinstance(raw.get("chapters"), list):
+        entries = raw["chapters"]
+    else:
+        raise InputError(
+            f"chapter map {path} must be a JSON list or an object with a 'chapters' list"
+        )
+
+    normalized: list[dict] = []
+    for index, entry in enumerate(entries):
+        if not isinstance(entry, dict):
+            raise InputError(f"chapter map entry {index} must be a JSON object")
+        rule: dict = {}
+
+        has_doc = "document" in entry
+        has_doc_index = "doc_index" in entry
+        if not has_doc and not has_doc_index:
+            raise InputError(
+                f"chapter map entry {index} must specify 'document' or 'doc_index'"
+            )
+        if has_doc:
+            doc = entry["document"]
+            if not isinstance(doc, str) or not doc.strip():
+                raise InputError(
+                    f"chapter map entry {index}: 'document' must be a non-empty string"
+                )
+            rule["document"] = doc.strip()
+        if has_doc_index:
+            doc_index = entry["doc_index"]
+            if isinstance(doc_index, bool) or not isinstance(doc_index, int) or doc_index < 0:
+                raise InputError(
+                    f"chapter map entry {index}: 'doc_index' must be a non-negative integer"
+                )
+            rule["doc_index"] = doc_index
+
+        skip = entry.get("skip", False)
+        if not isinstance(skip, bool):
+            raise InputError(f"chapter map entry {index}: 'skip' must be a boolean")
+        rule["skip"] = skip
+
+        has_audio = "audio" in entry and entry["audio"] is not None
+        has_track = "track" in entry and entry["track"] is not None
+        if has_audio:
+            audio = entry["audio"]
+            if isinstance(audio, bool) or not isinstance(audio, (str, int)):
+                raise InputError(
+                    f"chapter map entry {index}: 'audio' must be a filename string or track index"
+                )
+            if isinstance(audio, str):
+                if not audio.strip():
+                    raise InputError(
+                        f"chapter map entry {index}: 'audio' must not be empty"
+                    )
+                rule["audio"] = audio.strip()
+            else:
+                if audio < 1:
+                    raise InputError(
+                        f"chapter map entry {index}: 'audio' track index must be >= 1"
+                    )
+                rule["audio"] = audio
+        if has_track:
+            track = entry["track"]
+            if isinstance(track, bool) or not isinstance(track, int) or track < 1:
+                raise InputError(
+                    f"chapter map entry {index}: 'track' must be a positive integer"
+                )
+            rule["track"] = track
+
+        has_start = "start" in entry and entry["start"] is not None
+        has_end = "end" in entry and entry["end"] is not None
+        if has_start:
+            start = entry["start"]
+            if not _is_finite_number(start) or start < 0:
+                raise InputError(
+                    f"chapter map entry {index}: 'start' must be a finite non-negative number"
+                )
+            rule["start"] = float(start)
+        if has_end:
+            end = entry["end"]
+            if not _is_finite_number(end) or end <= 0:
+                raise InputError(
+                    f"chapter map entry {index}: 'end' must be a finite positive number"
+                )
+            rule["end"] = float(end)
+        if "start" in rule and "end" in rule and rule["end"] <= rule["start"]:
+            raise InputError(
+                f"chapter map entry {index}: 'end' ({rule['end']}) must be greater than "
+                f"'start' ({rule['start']})"
+            )
+
+        if not skip and not (has_audio or has_track or has_start or has_end):
+            raise InputError(
+                f"chapter map entry {index} must set 'skip: true' or pin 'audio', 'track', "
+                "or a 'start'/'end' window"
+            )
+        normalized.append(rule)
+    return normalized
+
+
+def _match_chapter_rule(
+    doc_index: int, doc_hrefs: dict[int, str] | None, chapter_map: list[dict]
+) -> dict | None:
+    href = doc_hrefs.get(doc_index) if doc_hrefs else None
+    candidates: tuple[str, ...] = ()
+    if href:
+        norm = href.replace("\\", "/")
+        decoded = unquote(norm)
+        candidates = (
+            norm.casefold(),
+            decoded.casefold(),
+            posixpath.basename(decoded).casefold(),
+        )
+    for rule in chapter_map:
+        if "doc_index" in rule and rule["doc_index"] == doc_index:
+            return rule
+        if "document" in rule and candidates:
+            pattern = rule["document"].replace("\\", "/").casefold()
+            if any(fnmatch.fnmatchcase(candidate, pattern) for candidate in candidates):
+                return rule
+    return None
+
+
+def _resolve_track_window(
+    rule: dict, tracks: list[AudioTrack]
+) -> tuple[float, float, list[AudioTrack]]:
+    pinned_track: AudioTrack | None = None
+    selector = rule.get("track")
+    if selector is None and isinstance(rule.get("audio"), int):
+        selector = rule["audio"]
+    if selector is not None:
+        pinned_track = next((track for track in tracks if track.index == selector), None)
+        if pinned_track is None:
+            raise AlignmentError(f"chapter map references missing audio track index {selector}")
+    elif isinstance(rule.get("audio"), str):
+        pattern = rule["audio"].replace("\\", "/").casefold()
+        for track in tracks:
+            names = (
+                os.path.basename(track.source).casefold(),
+                track.source.replace("\\", "/").casefold(),
+                track.href.replace("\\", "/").casefold(),
+                posixpath.basename(track.href).casefold(),
+            )
+            if pattern in names or any(fnmatch.fnmatchcase(name, pattern) for name in names):
+                pinned_track = track
+                break
+        if pinned_track is None:
+            raise AlignmentError(
+                f"chapter map references missing audio file '{rule['audio']}'"
+            )
+
+    if pinned_track is not None:
+        win_start = pinned_track.offset + rule.get("start", 0.0)
+        win_end = (
+            pinned_track.offset + rule["end"] if "end" in rule else pinned_track.end
+        )
+        win_start = max(pinned_track.offset, win_start)
+        win_end = min(pinned_track.end, win_end)
+        window_tracks = [pinned_track]
+    else:
+        total_end = tracks[-1].end
+        win_start = max(0.0, rule.get("start", 0.0))
+        win_end = min(total_end, rule.get("end", total_end))
+        window_tracks = [
+            track for track in tracks if track.end > win_start and track.offset < win_end
+        ] or tracks
+    if win_end <= win_start:
+        raise AlignmentError(
+            f"chapter map window [{win_start:.2f}, {win_end:.2f}] is empty for available audio"
+        )
+    return win_start, win_end, window_tracks
+
+
+def _align_subset(
     sentences: list[Sentence],
     words: list[Word],
     tracks: list[AudioTrack],
     *,
     log=print,
-) -> AlignmentResult:
-    """Time every sentence in the book against the narration."""
-    if not sentences:
-        raise AlignmentError("the ebook contains no sentences to align")
-    if not words:
-        raise AlignmentError(
-            "the narration produced no words. Check that the audio actually contains speech "
-            "and that --language matches it."
-        )
-
+) -> tuple[list[TimedSentence | None], list[dict], int, int, int, int, int]:
     book_tokens: list[str] = []
     book_raw: list[str] = []
     sentence_spans: list[tuple[int, int]] = []
@@ -232,10 +420,7 @@ def align(
     log(f"  aligning {len(book_tokens)} book tokens against {len(asr_tokens)} spoken tokens")
     pairs, unaligned = align_tokens(book_tokens, asr_tokens)
     if not pairs:
-        raise AlignmentError(
-            "no part of the narration matched the ebook. Are the audiobook and the ebook the "
-            "same work, and is --language correct?"
-        )
+        return [None] * len(sentences), [], 0, len(book_tokens), len(asr_tokens), 0, -1
 
     mapping = [-1] * len(book_tokens)
     for book_position, asr_position in pairs:
@@ -243,23 +428,17 @@ def align(
 
     first_match = pairs[0][0]
     last_match = pairs[-1][0]
-
-    result = AlignmentResult(
-        matched_tokens=len(pairs),
-        book_tokens=len(book_tokens),
-        asr_tokens=len(asr_tokens),
-        unaligned_regions=[
-            {
-                "book_tokens": [region[0], region[1]],
-                "excerpt": _excerpt(book_raw, region[0], region[1]),
-                "audio_seconds": [
-                    round(words[asr_origin[min(region[2], len(asr_origin) - 1)]].start, 2),
-                    round(words[asr_origin[min(region[3] - 1, len(asr_origin) - 1)]].end, 2),
-                ] if asr_origin else [0.0, 0.0],
-            }
-            for region in unaligned
-        ],
-    )
+    unaligned_regions = [
+        {
+            "book_tokens": [region[0], region[1]],
+            "excerpt": _excerpt(book_raw, region[0], region[1]),
+            "audio_seconds": [
+                round(words[asr_origin[min(region[2], len(asr_origin) - 1)]].start, 2),
+                round(words[asr_origin[min(region[3] - 1, len(asr_origin) - 1)]].end, 2),
+            ] if asr_origin else [0.0, 0.0],
+        }
+        for region in unaligned
+    ]
 
     timed: list[TimedSentence | None] = [None] * len(sentences)
     for index, sentence in enumerate(sentences):
@@ -305,19 +484,227 @@ def align(
         )
 
     _interpolate_gaps(sentences, sentence_spans, timed, tracks, first_match, last_match)
-    enforce_monotonic(timed, tracks)
-
-    result.timed = [entry for entry in timed if entry is not None]
-    result.skipped = [
-        sentence for index, sentence in enumerate(sentences) if timed[index] is None
-    ]
-    result.trimmed_head = sum(
+    trimmed_head = sum(
         1 for index, _ in enumerate(sentences) if sentence_spans[index][1] <= first_match
     )
-    result.trimmed_tail = sum(
+    trimmed_tail = sum(
         1 for index, _ in enumerate(sentences) if sentence_spans[index][0] > last_match
     )
-    return result
+    return (
+        timed,
+        unaligned_regions,
+        len(pairs),
+        len(book_tokens),
+        len(asr_tokens),
+        trimmed_head,
+        trimmed_tail,
+    )
+
+
+def _align_with_chapter_map(
+    sentences: list[Sentence],
+    words: list[Word],
+    tracks: list[AudioTrack],
+    chapter_map: list[dict],
+    doc_hrefs: dict[int, str] | None,
+    *,
+    log=print,
+) -> AlignmentResult:
+    doc_order: list[int] = []
+    by_doc: dict[int, list[int]] = defaultdict(list)
+    for position, sentence in enumerate(sentences):
+        if sentence.doc_index not in by_doc:
+            doc_order.append(sentence.doc_index)
+        by_doc[sentence.doc_index].append(position)
+
+    pinned_runs: list[tuple[float, float, list[AudioTrack], list[int], list[int]]] = []
+    pinned_windows: list[tuple[float, float]] = []
+    unmapped_docs: list[int] = []
+    prev_win_start: float | None = None
+
+    for doc_index in doc_order:
+        label = doc_hrefs.get(doc_index, f"doc {doc_index}") if doc_hrefs else f"doc {doc_index}"
+        rule = _match_chapter_rule(doc_index, doc_hrefs, chapter_map)
+        if rule is None:
+            unmapped_docs.append(doc_index)
+            continue
+        if rule.get("skip"):
+            log(f"  skipping {label} per chapter map")
+            continue
+        win_start, win_end, win_tracks = _resolve_track_window(rule, tracks)
+        if prev_win_start is not None and win_start < prev_win_start - 0.01:
+            log(
+                f"  warning: chapter map pins {label} to {win_start:.2f}s, "
+                f"earlier than the previous pinned document ({prev_win_start:.2f}s)"
+            )
+        prev_win_start = win_start
+        pinned_windows.append((win_start, win_end))
+        if (
+            pinned_runs
+            and abs(pinned_runs[-1][0] - win_start) < 1e-6
+            and abs(pinned_runs[-1][1] - win_end) < 1e-6
+        ):
+            pinned_runs[-1][3].append(doc_index)
+            pinned_runs[-1][4].extend(by_doc[doc_index])
+        else:
+            pinned_runs.append(
+                (win_start, win_end, win_tracks, [doc_index], list(by_doc[doc_index]))
+            )
+
+    timed: list[TimedSentence | None] = [None] * len(sentences)
+    unaligned_regions: list[dict] = []
+    matched_total = 0
+    book_total = 0
+    asr_total = 0
+
+    for win_start, win_end, win_tracks, run_docs, positions in pinned_runs:
+        sub_sentences = [sentences[pos] for pos in positions]
+        win_words = [word for word in words if win_start <= word.start < win_end]
+        labels = ", ".join(
+            doc_hrefs.get(idx, f"doc {idx}") if doc_hrefs else f"doc {idx}"
+            for idx in run_docs
+        )
+        if not win_words:
+            log(
+                f"  warning: no spoken words in pinned window "
+                f"[{win_start:.2f}, {win_end:.2f}] for {labels}"
+            )
+            continue
+        sub_timed, sub_unaligned, sub_matched, sub_book, sub_asr, _, _ = _align_subset(
+            sub_sentences, win_words, win_tracks, log=log
+        )
+        book_total += sub_book
+        asr_total += sub_asr
+        matched_total += sub_matched
+        unaligned_regions.extend(sub_unaligned)
+        if sub_matched == 0:
+            log(f"  warning: pinned document(s) {labels} had no match inside their audio window")
+            continue
+        for pos, entry in zip(positions, sub_timed, strict=True):
+            if entry is not None:
+                timed[pos] = entry
+
+    if unmapped_docs:
+        remaining_words = [
+            word
+            for word in words
+            if not any(win_start <= word.start < win_end for win_start, win_end in pinned_windows)
+        ]
+        unmapped_labels = ", ".join(
+            doc_hrefs.get(idx, f"doc {idx}") if doc_hrefs else f"doc {idx}"
+            for idx in unmapped_docs
+        )
+        if not remaining_words:
+            log(f"  warning: unmapped document(s) {unmapped_labels} have no remaining audio")
+        else:
+            positions = [pos for idx in unmapped_docs for pos in by_doc[idx]]
+            sub_sentences = [sentences[pos] for pos in positions]
+            sub_timed, sub_unaligned, sub_matched, sub_book, sub_asr, _, _ = _align_subset(
+                sub_sentences, remaining_words, tracks, log=log
+            )
+            book_total += sub_book
+            asr_total += sub_asr
+            matched_total += sub_matched
+            unaligned_regions.extend(sub_unaligned)
+            if sub_matched == 0:
+                log(
+                    f"  warning: unmapped document(s) {unmapped_labels} "
+                    "had no match in remaining audio"
+                )
+            else:
+                for pos, entry in zip(positions, sub_timed, strict=True):
+                    if entry is not None:
+                        timed[pos] = entry
+
+        # Warn if any unmapped doc aligned out of spine order relative to a pinned neighbor.
+        prev_time: float | None = None
+        for doc_index in doc_order:
+            doc_entries = [timed[pos] for pos in by_doc[doc_index] if timed[pos] is not None]
+            if not doc_entries:
+                continue
+            first_start = doc_entries[0].start
+            if (
+                doc_index in unmapped_docs
+                and prev_time is not None
+                and first_start < prev_time - 0.01
+            ):
+                label = (
+                    doc_hrefs.get(doc_index, f"doc {doc_index}")
+                    if doc_hrefs
+                    else f"doc {doc_index}"
+                )
+                log(
+                    f"  warning: unmapped document {label} aligned at {first_start:.2f}s, "
+                    f"before the preceding document ({prev_time:.2f}s)"
+                )
+            prev_time = doc_entries[-1].end
+
+    if matched_total == 0:
+        raise AlignmentError(
+            "no part of the narration matched the ebook. Are the audiobook and the ebook the "
+            "same work, and is --language correct?"
+        )
+
+    enforce_monotonic(timed, tracks)
+    return AlignmentResult(
+        timed=[entry for entry in timed if entry is not None],
+        skipped=[sentence for index, sentence in enumerate(sentences) if timed[index] is None],
+        unaligned_regions=unaligned_regions,
+        matched_tokens=matched_total,
+        book_tokens=book_total,
+        asr_tokens=asr_total,
+    )
+
+
+def align(
+    sentences: list[Sentence],
+    words: list[Word],
+    tracks: list[AudioTrack],
+    *,
+    log=print,
+    chapter_map: list[dict] | None = None,
+    doc_hrefs: dict[int, str] | None = None,
+) -> AlignmentResult:
+    """Time every sentence in the book against the narration."""
+    if not sentences:
+        raise AlignmentError("the ebook contains no sentences to align")
+    if not words:
+        raise AlignmentError(
+            "the narration produced no words. Check that the audio actually contains speech "
+            "and that --language matches it."
+        )
+    if chapter_map:
+        return _align_with_chapter_map(
+            sentences, words, tracks, chapter_map, doc_hrefs, log=log
+        )
+
+    (
+        timed,
+        unaligned_regions,
+        matched_tokens,
+        book_tokens,
+        asr_tokens,
+        trimmed_head,
+        trimmed_tail,
+    ) = _align_subset(sentences, words, tracks, log=log)
+    if matched_tokens == 0:
+        raise AlignmentError(
+            "no part of the narration matched the ebook. Are the audiobook and the ebook the "
+            "same work, and is --language correct?"
+        )
+    enforce_monotonic(timed, tracks)
+    return AlignmentResult(
+        timed=[entry for entry in timed if entry is not None],
+        skipped=[
+            sentence for index, sentence in enumerate(sentences) if timed[index] is None
+        ],
+        trimmed_head=trimmed_head,
+        trimmed_tail=trimmed_tail,
+        unaligned_regions=unaligned_regions,
+        matched_tokens=matched_tokens,
+        book_tokens=book_tokens,
+        asr_tokens=asr_tokens,
+    )
 
 
 def _build_sentence_word_timings(
