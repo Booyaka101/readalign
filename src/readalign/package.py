@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import posixpath
+import re
 import shutil
 import zipfile
 import zlib
@@ -16,6 +17,7 @@ from urllib.parse import quote, unquote, urlsplit
 
 from lxml import etree
 
+from .a11y import PRESETS, apply_accessibility_metadata, apply_preset_metadata
 from .align import TimedSentence
 from .audio import AudioTrack
 from .clock import format_clock
@@ -46,12 +48,55 @@ OVERLAY_DIR = "media-overlays"
 ACTIVE_CLASS = "-epub-media-overlay-active"
 PLAYBACK_ACTIVE_CLASS = "-epub-media-overlay-playback-active"
 
-#: Stylesheet injected so the highlight is visible in readers that honour media:active-class.
-ACTIVE_CLASS_CSS = f""".{ACTIVE_CLASS} {{
-\tbackground-color: rgba(255, 224, 96, 0.55);
-\tcolor: inherit;
-}}
-"""
+def _render_highlight_css(light_bg: str) -> str:
+    return (
+        f".{ACTIVE_CLASS} {{\n"
+        f"\tbackground-color: {light_bg};\n"
+        f"\tcolor: #111111;\n"
+        f"}}\n"
+        f"@media (prefers-color-scheme: dark) {{\n"
+        f"\t.{ACTIVE_CLASS} {{\n"
+        f"\t\tbackground-color: #2b4c7e;\n"
+        f"\t\tcolor: #f5f5f5;\n"
+        f"\t}}\n"
+        f"}}\n"
+    )
+
+
+#: Default highlight stylesheet with WCAG AA+ light and dark mode contrast.
+ACTIVE_CLASS_CSS = _render_highlight_css("rgba(255, 224, 96, 0.55)")
+
+_SAFE_COLOR_RE = re.compile(
+    r"^(?:#(?:[0-9a-fA-F]{3,4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})"
+    r"|[a-zA-Z]{3,32}"
+    r"|(?:rgb|rgba|hsl|hsla|oklch|oklab)\([0-9.,%\s/\-+]{1,80}\))$"
+)
+_UNSAFE_CSS_RE = re.compile(r"</style|<script|\x00", re.IGNORECASE)
+
+
+def _validate_css_color(color: str) -> str:
+    cleaned = color.strip()
+    if not cleaned or not _SAFE_COLOR_RE.fullmatch(cleaned):
+        raise InputError(f"invalid CSS highlight color: {color!r}")
+    return cleaned
+
+
+def build_highlight_css(color: str | None = None, custom_css: str | None = None) -> str:
+    """Build the injected media-overlay stylesheet with safe color and CSS validation."""
+    base = _render_highlight_css(_validate_css_color(color)) if color is not None else (
+        ACTIVE_CLASS_CSS
+    )
+
+    if custom_css is None:
+        return base
+    if _UNSAFE_CSS_RE.search(custom_css):
+        raise InputError("custom highlight CSS contains forbidden markup or null bytes")
+    stripped = custom_css.strip()
+    if not stripped:
+        return base
+    if color is None and ACTIVE_CLASS in stripped:
+        return stripped + "\n"
+    return base.rstrip() + "\n\n" + stripped + "\n"
 
 _MEDIA_TYPES_BY_SUFFIX = {
     ".mp3": "audio/mpeg",
@@ -234,12 +279,20 @@ def build_output(
     narrator: str | None = None,
     granularity: str = "sentence",
     external_audio_base: str | None = None,
+    highlight_color: str | None = None,
+    highlight_css: str | None = None,
+    accessibility_metadata: bool = False,
+    preset: str | None = None,
 ) -> tuple[Member, dict]:
     """Produce the member-name-to-bytes map of the output EPUB, and a summary of what changed."""
     if granularity not in GRANULARITIES:
         raise InputError(
             f"unknown SMIL granularity '{granularity}': expected one of {', '.join(GRANULARITIES)}"
         )
+    if preset is not None and preset not in PRESETS:
+        raise InputError(f"unknown preset '{preset}': expected one of {', '.join(PRESETS)}")
+    # Validate highlight options before mutating the package document.
+    build_highlight_css(color=highlight_color, custom_css=highlight_css)
     remote_base = (
         validate_external_audio_base(external_audio_base)
         if external_audio_base is not None
@@ -306,9 +359,18 @@ def build_output(
                 media_type,
             )
 
+    effective_color = highlight_color
+    if preset is not None:
+        preset_info = apply_preset_metadata(package, metadata, preset, narrator=narrator)
+        if highlight_color is None and highlight_css is None:
+            effective_color = preset_info.get("highlight_color")
+    elif accessibility_metadata:
+        apply_accessibility_metadata(metadata, narrator=narrator)
+
+    css_text = build_highlight_css(color=effective_color, custom_css=highlight_css)
     css_href = _free_resource_href(package, files, posixpath.join("css", "readalign.css"))
     css_path = package.resolve(css_href)
-    files[css_path] = ACTIVE_CLASS_CSS.encode("utf-8")
+    files[css_path] = css_text.encode("utf-8")
     _inject_stylesheet(package, manifest, css_href, css_path)
 
     overlays: list[tuple[str, float]] = []
@@ -372,6 +434,8 @@ def build_output(
         "active_class": ACTIVE_CLASS,
         "granularity": granularity,
         **({"external_audio_base": remote_base} if remote_base is not None else {}),
+        **({"accessibility_metadata": True} if accessibility_metadata or preset else {}),
+        **({"preset": preset} if preset is not None else {}),
     }
     return files, summary
 
