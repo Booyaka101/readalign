@@ -248,7 +248,7 @@ class TestWebUiHelpers:
         with pytest.raises(ValueError, match="loopback"):
             webui.create_proof_server(str(html_file), host="0.0.0.0", port=0)
 
-    def test_studio_js_passes_node_check(self, tmp_path: Path) -> None:
+    def test_studio_and_proof_js_pass_node_check(self, tmp_path: Path) -> None:
         node = shutil.which("node")
         if not node:
             pytest.skip("node not installed")
@@ -263,7 +263,67 @@ class TestWebUiHelpers:
         js_file = tmp_path / "studio.js"
         js_file.write_text(scripts[0], encoding="utf-8")
         proc = subprocess.run([node, "--check", str(js_file)], capture_output=True, text=True)
-        assert proc.returncode == 0, f"node --check failed:\n{proc.stderr}"
+        assert proc.returncode == 0, f"Studio node --check failed:\n{proc.stderr}"
+
+        from readalign.proofing import build_proof_html
+
+        proof_page = build_proof_html(
+            {
+                "input": {"title": "Syntax Check"},
+                "granularity": "word",
+                "coverage": {"sentences": 1, "aligned": 1},
+                "drift": {"max": 0.1, "p95": 0.1, "threshold": 2.5, "within_threshold": True},
+            },
+            [],
+            audio_sources={1: "audio/ch1.mp3"},
+            sentences=[
+                {
+                    "id": "s1",
+                    "document": "ch1.xhtml",
+                    "doc_index": 0,
+                    "text": "Hello world.",
+                    "track_index": 1,
+                    "audio_file": "ch1.mp3",
+                    "book_time": 0.0,
+                    "track_time": 0.0,
+                    "duration": 1.0,
+                    "w": [["Hello", 0.0, 0.4], ["world.", 0.45, 0.95]],
+                }
+            ],
+        )
+        proof_scripts = re.findall(r"<script>(.*?)</script>", proof_page, re.DOTALL)
+        assert proof_scripts, "Expected inline <script> in Proof HTML"
+        proof_js = tmp_path / "proof.js"
+        proof_js.write_text(proof_scripts[0], encoding="utf-8")
+        proc2 = subprocess.run([node, "--check", str(proof_js)], capture_output=True, text=True)
+        assert proc2.returncode == 0, f"Proof node --check failed:\n{proc2.stderr}"
+
+    def test_studio_disabled_cta_neutral_and_no_kbd_box(self) -> None:
+        page = webui.render_studio_html(
+            session_token="test-token-123",
+            doctor_info=_fake_doctor(),
+        )
+        # Neutral disabled styling without washed-out opacity
+        disabled_match = re.search(r"\.cta-btn:disabled\s*\{([^}]*)\}", page, re.DOTALL)
+        assert disabled_match is not None
+        disabled_css = disabled_match.group(1)
+        assert "background: var(--surface-subtle)" in disabled_css
+        assert "color: var(--ink-3)" in disabled_css
+        assert "border: 1px solid var(--border)" in disabled_css
+        assert "opacity: 1" in disabled_css
+        assert "cursor: not-allowed" in disabled_css
+        assert "opacity: 0.4" not in disabled_css
+
+        # No boxed Ctrl+↵ <kbd> inside the button; clean title tooltip instead
+        assert "cta-kbd" not in page
+        assert "Ctrl+\u21b5" not in page
+        btn_match = re.search(
+            r'<button[^>]*id="run-btn"[^>]*>(.*?)</button>', page, re.DOTALL
+        )
+        assert btn_match is not None
+        assert 'title="Run (Ctrl+Enter)"' in btn_match.group(0)
+        assert "<kbd" not in btn_match.group(1)
+        assert 'ev.key === "Enter"' in page
 
     def test_free_port_fallback_when_port_occupied(self) -> None:
         first = webui.create_studio_server(port=0, doctor_fn=_fake_doctor)
@@ -693,6 +753,143 @@ class TestLiveStudioServer:
         assert any("min_conf=0.0" in line for line in done["logs"])
         kinds = {a["kind"] for a in done["artifacts"]}
         assert {"proof_html", "pickups_md", "pickups_csv", "markers", "report_json"} <= kinds
+
+    def test_studio_all_settings_forwarded_to_build_and_proof_options(
+        self, tmp_path: Path
+    ) -> None:
+        captured: dict[str, object] = {}
+
+        def _capture_build(options, *, log=print):
+            captured["build"] = options
+            Path(options.out).write_bytes(b"PK\x03\x04epub")
+            Path(options.report).write_text(json.dumps({"coverage": {}}), encoding="utf-8")
+            return BuildResult(
+                exit_code=0,
+                output=options.out,
+                report_path=options.report,
+                report={"coverage": {}},
+                ok=True,
+            )
+
+        def _capture_proof(options, *, log=print):
+            captured["proof"] = options
+            out_dir = Path(options.out_dir)
+            out_dir.mkdir(parents=True, exist_ok=True)
+            (out_dir / "proof.html").write_text("<html></html>", encoding="utf-8")
+            return {
+                "exit_code": 0,
+                "out_dir": str(out_dir),
+                "report_path": str(out_dir / "proof-report.json"),
+                "report": {"analysis": {"summary": {}}},
+                "ok": True,
+            }
+
+        srv = webui.create_studio_server(
+            host="127.0.0.1",
+            port=0,
+            workspace_dir=str(tmp_path / "studio-opts"),
+            doctor_fn=_fake_doctor,
+            build_runner=_capture_build,
+            proof_runner=_capture_proof,
+        )
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            host, port = srv.bound_host, srv.bound_port
+            tok = {"X-ReadAlign-Token": srv.session_token, "Content-Type": "application/json"}
+
+            epub_file = tmp_path / "book.epub"
+            audio_file = tmp_path / "audio.mp3"
+            custom_out = tmp_path / "custom-out"
+            epub_file.write_bytes(b"epub")
+            audio_file.write_bytes(b"mp3")
+
+            # Build job with every option populated (including quoted Windows-style paths)
+            build_payload = {
+                "mode": "build",
+                "input_mode": "local",
+                "epub_path": f'"{epub_file}"',
+                "audio_path": f'"{audio_file}"',
+                "out_dir": f'"{custom_out}"',
+                "model": "small",
+                "granularity": "word",
+                "preset": "apple-books",
+                "proof_report": False,
+                "language": "es",
+                "skip_doc": "cover.xhtml, toc.xhtml",
+                "batch_size": 4,
+                "aligner": "qwen3",
+            }
+            st, _, body = _http_request(
+                host,
+                port,
+                "POST",
+                "/api/jobs",
+                body=json.dumps(build_payload).encode(),
+                headers=tok,
+            )
+            assert st == 202
+            job_id = json.loads(body.decode())["id"]
+            done = _wait_for_job(host, port, job_id)
+            assert done["status"] == "succeeded"
+
+            b_opts = captured["build"]
+            assert b_opts.epub == str(epub_file.resolve())
+            assert b_opts.audio == str(audio_file.resolve())
+            assert Path(b_opts.out).parent.resolve() == custom_out.resolve()
+            assert b_opts.model == "small"
+            assert b_opts.granularity == "word"
+            assert b_opts.preset == "apple-books"
+            assert b_opts.accessibility_metadata is True
+            assert b_opts.proof_report is None
+            assert b_opts.language == "es"
+            assert tuple(b_opts.skip_doc) == ("cover.xhtml", "toc.xhtml")
+            assert b_opts.batch_size == 4
+            assert b_opts.aligner == "qwen3"
+
+            # Proof job with every option populated (including skip_docs / output_dir aliases)
+            proof_out = tmp_path / "proof-custom"
+            proof_payload = {
+                "mode": "proof",
+                "input_mode": "local",
+                "epub_path": str(epub_file),
+                "audio_path": str(audio_file),
+                "output_dir": str(proof_out),
+                "model": "tiny.en",
+                "daw": "audition",
+                "long_pause_seconds": 4.0,
+                "include_low_confidence": True,
+                "language": "fr",
+                "skip_docs": "front.xhtml, back.xhtml",
+                "batch_size": 2,
+            }
+            st2, _, body2 = _http_request(
+                host,
+                port,
+                "POST",
+                "/api/jobs",
+                body=json.dumps(proof_payload).encode(),
+                headers=tok,
+            )
+            assert st2 == 202
+            job_id2 = json.loads(body2.decode())["id"]
+            done2 = _wait_for_job(host, port, job_id2)
+            assert done2["status"] == "succeeded"
+
+            p_opts = captured["proof"]
+            assert p_opts.out_dir == str(proof_out.resolve())
+            assert p_opts.model == "tiny.en"
+            assert p_opts.daw == "audition"
+            assert p_opts.long_pause_seconds == pytest.approx(4.0)
+            assert p_opts.include_low_confidence is True
+            assert p_opts.min_confidence == 0.0
+            assert p_opts.language == "fr"
+            assert tuple(p_opts.skip_doc) == ("front.xhtml", "back.xhtml")
+            assert p_opts.batch_size == 2
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            t.join(timeout=2)
 
 
 # ---------------------------------------------------------------------------

@@ -12,6 +12,7 @@ import contextlib
 import hmac
 import html
 import json
+import math
 import mimetypes
 import os
 import re
@@ -723,6 +724,13 @@ def _parse_skip_docs(raw: Any) -> list[str]:
     return [item for item in items if item]
 
 
+def _strip_outer_quotes(raw: str) -> str:
+    cleaned = raw.strip()
+    if len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in {'"', "'"}:
+        return cleaned[1:-1].strip()
+    return cleaned
+
+
 def _extract_build_metrics(report: dict[str, Any] | None) -> dict[str, Any]:
     if not isinstance(report, dict):
         return {}
@@ -1009,8 +1017,8 @@ class StudioState:
             audio_path = os.path.join(self.uploads_root, session, "audio")
             media_roots = _normalize_roots([audio_path])
         else:
-            epub_raw = str(payload.get("epub_path") or "").strip()
-            audio_raw = str(payload.get("audio_path") or "").strip()
+            epub_raw = _strip_outer_quotes(str(payload.get("epub_path") or ""))
+            audio_raw = _strip_outer_quotes(str(payload.get("audio_path") or ""))
             if not epub_raw:
                 raise InputError("Enter the local path to an EPUB file.")
             if not audio_raw:
@@ -1031,7 +1039,7 @@ class StudioState:
         preset_raw = str(payload.get("preset") or "standard").strip().lower()
         if preset_raw in {"standard", "", "none"}:
             preset: str | None = None
-            a11y = False
+            a11y = bool(payload.get("accessibility_metadata", False))
         elif preset_raw == "apple-books":
             preset = "apple-books"
             a11y = True
@@ -1046,32 +1054,46 @@ class StudioState:
         if daw not in {"reaper", "audition", "protools"}:
             raise InputError("daw must be 'reaper', 'audition', or 'protools'.")
 
+        raw_pause = payload.get("long_pause_seconds", 2.5)
+        if isinstance(raw_pause, bool):
+            raise InputError("long_pause_seconds must be a number.")
         try:
-            long_pause_seconds = float(payload.get("long_pause_seconds", 2.5))
+            long_pause_seconds = float(raw_pause)
         except (TypeError, ValueError) as exc:
             raise InputError("long_pause_seconds must be a number.") from exc
-        if long_pause_seconds <= 0:
+        if not math.isfinite(long_pause_seconds) or long_pause_seconds <= 0:
             raise InputError("long_pause_seconds must be positive.")
 
         include_low_conf = bool(payload.get("include_low_confidence", False))
         if include_low_conf:
             min_confidence = 0.0
         else:
+            raw_min_conf = payload.get("min_confidence", 0.75)
+            if isinstance(raw_min_conf, bool):
+                raise InputError("min_confidence must be a number between 0 and 1.")
             try:
-                min_confidence = float(payload.get("min_confidence", 0.75))
+                min_confidence = float(raw_min_conf)
             except (TypeError, ValueError) as exc:
                 raise InputError("min_confidence must be a number between 0 and 1.") from exc
-            if not 0.0 <= min_confidence <= 1.0:
+            if not math.isfinite(min_confidence) or not 0.0 <= min_confidence <= 1.0:
                 raise InputError("min_confidence must be between 0 and 1.")
 
+        raw_batch = payload.get("batch_size", 1)
+        if isinstance(raw_batch, bool):
+            raise InputError("batch_size must be a positive integer.")
         try:
-            batch_size = int(payload.get("batch_size", 1))
+            batch_size = int(raw_batch)
         except (TypeError, ValueError) as exc:
             raise InputError("batch_size must be a positive integer.") from exc
+        if isinstance(raw_batch, float) and not raw_batch.is_integer():
+            raise InputError("batch_size must be a positive integer.")
         if batch_size < 1:
             raise InputError("batch_size must be a positive integer.")
 
-        skip_doc = _parse_skip_docs(payload.get("skip_doc"))
+        raw_skip = payload.get("skip_doc")
+        if raw_skip is None:
+            raw_skip = payload.get("skip_docs")
+        skip_doc = _parse_skip_docs(raw_skip)
 
         aligner_raw = str(payload.get("aligner") or "").strip().lower()
         if aligner_raw in {"", "none"}:
@@ -1083,7 +1105,10 @@ class StudioState:
 
         job_id = secrets.token_hex(6)
         job_dir = os.path.join(self.jobs_root, job_id)
-        out_override = str(payload.get("out_dir") or "").strip() if input_mode == "local" else ""
+        raw_out = payload.get("out_dir")
+        if raw_out is None:
+            raw_out = payload.get("output_dir")
+        out_override = _strip_outer_quotes(str(raw_out or "")) if input_mode == "local" else ""
         if out_override:
             out_dir = os.path.abspath(os.path.expanduser(out_override))
         else:
@@ -2494,28 +2519,20 @@ details.adv-drawer[open] .adv-chevron {
   cursor: pointer;
   display: flex;
   align-items: center;
-  justify-content: space-between;
+  justify-content: center;
   gap: 8px;
-  transition: background 0.12s ease, border-color 0.12s ease, opacity 0.12s ease;
+  transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
 }
 .cta-btn:hover:not(:disabled) {
   background: var(--accent-hover);
   border-color: var(--accent-hover);
 }
 .cta-btn:disabled {
-  opacity: 0.44;
+  background: var(--surface-subtle);
+  color: var(--ink-3);
+  border: 1px solid var(--border);
+  opacity: 1;
   cursor: not-allowed;
-}
-.cta-kbd {
-  font-family: var(--font-mono);
-  font-size: 10.5px;
-  font-weight: 600;
-  padding: 1px 5px;
-  border-radius: 3px;
-  border: 1px solid rgba(255, 255, 255, 0.35);
-  background: rgba(0, 0, 0, 0.12);
-  color: inherit;
-  opacity: 0.9;
 }
 .rail-caption {
   display: flex;
@@ -3278,6 +3295,7 @@ _STUDIO_JS = r"""
     daw: "reaper",
     uploads: { epub: null, audio: [] },
     uploading: false,
+    jobRunning: false,
     activeJobId: null,
     logOffset: 0,
     allLogs: [],
@@ -3480,6 +3498,11 @@ _STUDIO_JS = r"""
     if (CONFIG.envReady === false) {
       runBtn.disabled = true;
       if (hintEl) { hintEl.textContent = "Check Environment diagnostics"; }
+      return;
+    }
+    if (state.jobRunning) {
+      runBtn.disabled = true;
+      if (hintEl) { hintEl.textContent = "Job running..."; }
       return;
     }
     runBtn.disabled = !ready;
@@ -4010,9 +4033,11 @@ _STUDIO_JS = r"""
         }
 
         if (job.status === "succeeded" || job.status === "completed_with_warnings") {
+          state.jobRunning = false;
           updateLivePipeline(state.allLogs, true);
           renderCompleted(job);
         } else {
+          state.jobRunning = false;
           renderFailed(job);
         }
         updateRunReady();
@@ -4022,33 +4047,47 @@ _STUDIO_JS = r"""
       });
   }
 
+  function collectOptions() {
+    var outEl = document.getElementById("local-out");
+    var proofEl = document.getElementById("opt-proof-report");
+    var langEl = document.getElementById("opt-language");
+    var alignerEl = document.getElementById("opt-aligner");
+    var pauseEl = document.getElementById("opt-pause");
+    var skipEl = document.getElementById("opt-skip-doc");
+    var batchEl = document.getElementById("opt-batch-size");
+    var lowConfEl = document.getElementById("opt-low-conf");
+    return {
+      mode: state.mode,
+      input_mode: state.inputMode,
+      session: uploadSession,
+      epub_path: localEpubInput ? localEpubInput.value.trim() : "",
+      audio_path: localAudioInput ? localAudioInput.value.trim() : "",
+      out_dir: outEl ? outEl.value.trim() : "",
+      model: state.model,
+      granularity: state.granularity,
+      preset: state.preset,
+      accessibility_metadata: state.preset === "apple-books",
+      proof_report: Boolean(proofEl && proofEl.checked),
+      language: langEl ? langEl.value.trim() : "",
+      aligner: alignerEl ? alignerEl.value.trim() : "",
+      daw: state.daw,
+      long_pause_seconds: Number((pauseEl && pauseEl.value) || 2.5),
+      skip_doc: skipEl ? skipEl.value.trim() : "",
+      batch_size: Number((batchEl && batchEl.value) || 1),
+      include_low_confidence: Boolean(lowConfEl && lowConfEl.checked)
+    };
+  }
+
   function startJob() {
     setError("");
     if (state.pollTimer) {
       window.clearTimeout(state.pollTimer);
       state.pollTimer = null;
     }
-    var payload = {
-      mode: state.mode,
-      input_mode: state.inputMode,
-      session: uploadSession,
-      epub_path: localEpubInput ? localEpubInput.value.trim() : "",
-      audio_path: localAudioInput ? localAudioInput.value.trim() : "",
-      out_dir: (document.getElementById("local-out") || {}).value || "",
-      model: state.model,
-      granularity: state.granularity,
-      preset: state.preset,
-      proof_report: Boolean((document.getElementById("opt-proof-report") || {}).checked),
-      language: ((document.getElementById("opt-language") || {}).value || "").trim(),
-      aligner: ((document.getElementById("opt-aligner") || {}).value || "").trim(),
-      daw: state.daw,
-      long_pause_seconds: Number((document.getElementById("opt-pause") || {}).value || 2.5),
-      skip_doc: ((document.getElementById("opt-skip-doc") || {}).value || "").trim(),
-      batch_size: Number((document.getElementById("opt-batch-size") || {}).value || 1),
-      include_low_confidence: Boolean((document.getElementById("opt-low-conf") || {}).checked)
-    };
+    var payload = collectOptions();
 
-    if (runBtn) { runBtn.disabled = true; }
+    state.jobRunning = true;
+    updateRunReady();
     fetch("/api/jobs", {
       method: "POST",
       headers: {
@@ -4062,6 +4101,7 @@ _STUDIO_JS = r"""
       })
       .then(function (res) {
         if (!res.ok) {
+          state.jobRunning = false;
           setError((res.data && res.data.error) || "Could not start job.");
           updateRunReady();
           return;
@@ -4081,6 +4121,7 @@ _STUDIO_JS = r"""
         pollJob();
       })
       .catch(function (err) {
+        state.jobRunning = false;
         setError(err && err.message ? err.message : "Failed to submit job.");
         updateRunReady();
       });
@@ -4390,9 +4431,8 @@ def render_studio_html(
         "</div>\n"
         '<div class="rail-footer">\n'
         '<div class="inline-alert hidden" id="form-error" role="alert"></div>\n'
-        '<button type="button" class="cta-btn" id="run-btn" disabled>'
+        '<button type="button" class="cta-btn" id="run-btn" title="Run (Ctrl+Enter)" disabled>'
         '<span id="run-btn-label">Build Read-Along EPUB</span>'
-        '<kbd class="cta-kbd">Ctrl+\u21b5</kbd>'
         "</button>\n"
         '<div class="rail-caption">'
         "<span>Booyaka101 \u00b7 100% local, zero upload</span>"

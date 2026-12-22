@@ -285,6 +285,8 @@ def _collect_readalong_sentences(
     result: AlignmentResult,
     tracks: list[AudioTrack],
     doc_hrefs: dict[int, str] | None = None,
+    *,
+    granularity: str = "sentence",
 ) -> list[dict]:
     """Collect sorted timed sentences for the Read-Along Preview workbench tab."""
     if not result.timed or not tracks:
@@ -295,32 +297,42 @@ def _collect_readalong_sentences(
         result.timed,
         key=lambda item: (item.start, item.end, item.sentence.doc_index, item.sentence.index),
     )
+    include_words = str(granularity or "sentence").strip().lower() == "word"
     rows: list[dict] = []
     for entry in timed_sorted:
         track = track_by_index.get(entry.track_index) or _track_for(ordered_tracks, entry.start)
         b_time = max(0.0, entry.start)
-        t_time = max(0.0, b_time - track.offset) + max(0.0, float(track.source_offset))
+        src_offset = max(0.0, float(track.source_offset))
+        t_time = max(0.0, b_time - track.offset) + src_offset
         doc = (
             doc_hrefs[entry.sentence.doc_index]
             if doc_hrefs and entry.sentence.doc_index in doc_hrefs
             else f"doc-{entry.sentence.doc_index}"
         )
-        rows.append(
-            {
-                "id": entry.sentence.fragment_id,
-                "document": doc,
-                "doc_index": entry.sentence.doc_index,
-                "text": _single_line(entry.sentence.text),
-                "track_index": track.index,
-                "audio_file": os.path.basename(track.source),
-                "book_time": round(b_time, 3),
-                "track_time": round(t_time, 3),
-                "duration": round(max(0.0, entry.end - entry.start), 3),
-                "confidence": round(entry.confidence, 4),
-                "interpolated": bool(entry.interpolated),
-                "drift": round(entry.drift, 3),
-            }
-        )
+        row: dict = {
+            "id": entry.sentence.fragment_id,
+            "document": doc,
+            "doc_index": entry.sentence.doc_index,
+            "text": _single_line(entry.sentence.text),
+            "track_index": track.index,
+            "audio_file": os.path.basename(track.source),
+            "book_time": round(b_time, 3),
+            "track_time": round(t_time, 3),
+            "duration": round(max(0.0, entry.end - entry.start), 3),
+            "confidence": round(entry.confidence, 4),
+            "interpolated": bool(entry.interpolated),
+            "drift": round(entry.drift, 3),
+        }
+        if include_words and entry.word_timings:
+            row["w"] = [
+                [
+                    tw.text,
+                    round(max(0.0, tw.start - track.offset + src_offset), 3),
+                    round(max(0.0, tw.end - track.offset + src_offset), 3),
+                ]
+                for tw in entry.word_timings
+            ]
+        rows.append(row)
     return rows
 
 
@@ -1842,6 +1854,10 @@ button, input, select { font: inherit; color: inherit; }
   background: var(--accent-soft);
   border-left-color: var(--accent);
 }
+.ra-row.has-words.active-sentence {
+  background: var(--surface-subtle);
+  border-left-color: var(--accent);
+}
 .ra-time {
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
@@ -1851,6 +1867,38 @@ button, input, select { font: inherit; color: inherit; }
 .ra-text {
   font: 16px/1.65 var(--font-prose);
   color: var(--ink);
+}
+.ra-word {
+  border-radius: 3px;
+  padding: 0 2px;
+  cursor: pointer;
+}
+.ra-word:hover {
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+}
+.ra-word.active-word {
+  background: var(--accent);
+  color: #ffffff;
+}
+.ra-sync-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface-subtle);
+  color: var(--ink-2);
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.ra-sync-badge.is-word {
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+  border-color: var(--accent);
 }
 .ra-badge {
   font-family: var(--font-mono);
@@ -2662,6 +2710,7 @@ _JS = """
         }
       }
       updateTransportReadout();
+      highlightActiveSentence(activeTrackId, clamped);
     } catch (e) {
       showAudioError(player.getAttribute("src") || "");
     }
@@ -2824,12 +2873,13 @@ _JS = """
     });
   }
 
-  // Read-Along Preview rendering & live active sentence tracking
+  // Read-Along Preview rendering & live active sentence / word tracking
   var raList = document.getElementById("readalong-list");
   var raChapters = document.getElementById("ra-chapters");
   var raAutoscroll = document.getElementById("ra-autoscroll");
   var raByTrack = {};
   var activeRaRow = null;
+  var activeRaWord = null;
 
   function renderReadAlong() {
     if (!raList) { return; }
@@ -2896,7 +2946,33 @@ _JS = """
         tEl.textContent = formatClock(s.seek_time);
         var txtEl = document.createElement("span");
         txtEl.className = "ra-text";
-        txtEl.textContent = s.text || "";
+        var wordEntries = null;
+        if (Array.isArray(s.w) && s.w.length) {
+          row.classList.add("has-words");
+          wordEntries = [];
+          s.w.forEach(function (tw, wIdx) {
+            if (wIdx > 0) {
+              txtEl.appendChild(document.createTextNode(" "));
+            }
+            var wText = String(tw[0] || "");
+            var wStart = Number(tw[1] || 0);
+            var wEnd = Number(tw[2] || wStart);
+            var wSpan = document.createElement("span");
+            wSpan.className = "ra-word";
+            wSpan.textContent = wText;
+            wSpan.addEventListener("click", function (ev) {
+              ev.stopPropagation();
+              clipStart = null;
+              clipEnd = null;
+              if (tpLabel) { tpLabel.textContent = (s.document || "") + "#" + (s.id || ""); }
+              seekTrack(String(s.track_index), wStart, true);
+            });
+            txtEl.appendChild(wSpan);
+            wordEntries.push({ start: wStart, end: wEnd, el: wSpan });
+          });
+        } else {
+          txtEl.textContent = s.text || "";
+        }
         row.appendChild(tEl);
         row.appendChild(txtEl);
         var cnt = issueCounts[(s.document || "") + "#" + (s.id || "")] || 0;
@@ -2919,6 +2995,7 @@ _JS = """
           start: Number(s.seek_time || 0),
           end: Number(s.seek_time || 0) + Math.max(0.05, Number(s.duration || 0)),
           row: row,
+          words: wordEntries,
           label: (s.document || "") + (s.id ? "#" + s.id : "")
         });
       });
@@ -2947,25 +3024,52 @@ _JS = """
     }
     var entry = found >= 0 && currentTime <= list[found].end + 0.25 ? list[found] : null;
     var nextRow = entry ? entry.row : null;
-    if (nextRow === activeRaRow) { return; }
-    if (activeRaRow) { activeRaRow.classList.remove("active-sentence"); }
-    activeRaRow = nextRow;
-    if (activeRaRow) {
-      activeRaRow.classList.add("active-sentence");
-      if (tpLabel && (activeTab === "readalong" || clipStart === null) && entry.label) {
-        tpLabel.textContent = entry.label;
-      }
-      if (activeTab === "readalong" && raAutoscroll && raAutoscroll.checked) {
-        var headerEl = document.querySelector(".studio-header");
-        var transportEl = document.querySelector(".transport-bar");
-        var headerBottom = headerEl ? headerEl.getBoundingClientRect().bottom : 0;
-        var transportTop = transportEl
-          ? transportEl.getBoundingClientRect().top : window.innerHeight;
-        var rowRect = activeRaRow.getBoundingClientRect();
-        if (rowRect.top < headerBottom + 12 || rowRect.bottom > transportTop - 12) {
-          try { activeRaRow.scrollIntoView({ block: "nearest", behavior: "smooth" }); } catch (e) {}
+    if (nextRow !== activeRaRow) {
+      if (activeRaRow) { activeRaRow.classList.remove("active-sentence"); }
+      activeRaRow = nextRow;
+      if (activeRaRow) {
+        activeRaRow.classList.add("active-sentence");
+        if (tpLabel && (activeTab === "readalong" || clipStart === null) && entry.label) {
+          tpLabel.textContent = entry.label;
+        }
+        if (activeTab === "readalong" && raAutoscroll && raAutoscroll.checked) {
+          var headerEl = document.querySelector(".studio-header");
+          var transportEl = document.querySelector(".transport-bar");
+          var headerBottom = headerEl ? headerEl.getBoundingClientRect().bottom : 0;
+          var transportTop = transportEl
+            ? transportEl.getBoundingClientRect().top : window.innerHeight;
+          var rowRect = activeRaRow.getBoundingClientRect();
+          if (rowRect.top < headerBottom + 12 || rowRect.bottom > transportTop - 12) {
+            try {
+              activeRaRow.scrollIntoView({ block: "nearest", behavior: "smooth" });
+            } catch (e) {}
+          }
         }
       }
+    }
+    var nextWord = null;
+    if (entry && entry.words && entry.words.length) {
+      var wList = entry.words;
+      var wLo = 0;
+      var wHi = wList.length - 1;
+      var wFound = -1;
+      while (wLo <= wHi) {
+        var wMid = (wLo + wHi) >> 1;
+        if (wList[wMid].start <= currentTime) {
+          wFound = wMid;
+          wLo = wMid + 1;
+        } else {
+          wHi = wMid - 1;
+        }
+      }
+      if (wFound >= 0 && currentTime <= wList[wFound].end + 0.2) {
+        nextWord = wList[wFound].el;
+      }
+    }
+    if (nextWord !== activeRaWord) {
+      if (activeRaWord) { activeRaWord.classList.remove("active-word"); }
+      activeRaWord = nextWord;
+      if (activeRaWord) { activeRaWord.classList.add("active-word"); }
     }
   }
 
@@ -2982,28 +3086,52 @@ _JS = """
     highlightActiveSentence(tid, player.currentTime || 0);
   }
 
+  var rafId = null;
+  function stopRaf() {
+    if (rafId !== null && typeof window.cancelAnimationFrame === "function") {
+      window.cancelAnimationFrame(rafId);
+    }
+    rafId = null;
+  }
+  function rafTick() {
+    var player = activePlayer();
+    if (!player || player.paused || player.ended) {
+      rafId = null;
+      return;
+    }
+    handlePlaybackTick(player, activeTrackId);
+    rafId = window.requestAnimationFrame(rafTick);
+  }
+  function startRaf() {
+    if (rafId !== null || typeof window.requestAnimationFrame !== "function") {
+      return;
+    }
+    rafId = window.requestAnimationFrame(rafTick);
+  }
+
   Object.keys(players).forEach(function (tid) {
     var player = players[tid];
     player.addEventListener("timeupdate", function () { handlePlaybackTick(player, tid); });
     player.addEventListener("loadedmetadata", updateTransportReadout);
-    player.addEventListener("play", updateTransportReadout);
-    player.addEventListener("pause", updateTransportReadout);
-    player.addEventListener("ended", updateTransportReadout);
+    player.addEventListener("play", function () {
+      updateTransportReadout();
+      startRaf();
+    });
+    player.addEventListener("pause", function () {
+      stopRaf();
+      updateTransportReadout();
+      handlePlaybackTick(player, tid);
+    });
+    player.addEventListener("ended", function () {
+      stopRaf();
+      updateTransportReadout();
+      handlePlaybackTick(player, tid);
+    });
     player.addEventListener("error", function () {
+      stopRaf();
       showAudioError(player.getAttribute("src") || "");
     });
   });
-
-  function rafLoop() {
-    var player = activePlayer();
-    if (player && !player.paused) {
-      handlePlaybackTick(player, activeTrackId);
-    }
-    window.requestAnimationFrame(rafLoop);
-  }
-  if (typeof window.requestAnimationFrame === "function") {
-    window.requestAnimationFrame(rafLoop);
-  }
 
   // Keyboard shortcuts
   function isEditableTarget(target) {
@@ -3206,11 +3334,17 @@ def build_proof_html(
     track_time_offsets: dict[int, float] | None = None,
     trusted_file_uris: set[str] | None = None,
     sentences: list[dict] | None = None,
+    granularity: str | None = None,
 ) -> str:
     """Build a self-contained, XSS-safe Booyaka Instrument HTML proofing workbench."""
     metrics = report_metrics(report)
     page_title = title or report.get("input", {}).get("title") or "readalign Proofing Report"
     generated = str(report.get("generated", "") or "")
+    resolved_granularity = (
+        str(granularity or report.get("granularity") or "sentence").strip().lower()
+    )
+    if resolved_granularity not in {"sentence", "word"}:
+        resolved_granularity = "sentence"
     sentence_list = list(sentences or [])
 
     safe_sources: dict[int, str] = {}
@@ -3375,21 +3509,35 @@ def build_proof_html(
     for sent in sentence_list:
         t_idx = int(sent.get("track_index", 0) or 0)
         t_time = max(0.0, float(sent.get("track_time", 0.0) or 0.0))
-        s_seek = max(0.0, t_time + float(offsets.get(t_idx, 0.0)))
-        client_sentences.append(
-            {
-                "id": str(sent.get("id", "")),
-                "document": str(sent.get("document", "")),
-                "doc_index": int(sent.get("doc_index", 0) or 0),
-                "text": str(sent.get("text", "")),
-                "track_index": t_idx,
-                "audio_file": str(sent.get("audio_file", "")),
-                "book_time": round(float(sent.get("book_time", 0.0) or 0.0), 3),
-                "track_time": round(t_time, 3),
-                "seek_time": round(s_seek, 3),
-                "duration": round(max(0.0, float(sent.get("duration", 0.0) or 0.0)), 3),
-            }
-        )
+        t_offset = float(offsets.get(t_idx, 0.0))
+        s_seek = max(0.0, t_time + t_offset)
+        sent_item: dict = {
+            "id": str(sent.get("id", "")),
+            "document": str(sent.get("document", "")),
+            "doc_index": int(sent.get("doc_index", 0) or 0),
+            "text": str(sent.get("text", "")),
+            "track_index": t_idx,
+            "audio_file": str(sent.get("audio_file", "")),
+            "book_time": round(float(sent.get("book_time", 0.0) or 0.0), 3),
+            "track_time": round(t_time, 3),
+            "seek_time": round(s_seek, 3),
+            "duration": round(max(0.0, float(sent.get("duration", 0.0) or 0.0)), 3),
+        }
+        raw_words = sent.get("w")
+        if isinstance(raw_words, list) and raw_words:
+            words_out: list[list] = []
+            for tw in raw_words:
+                if isinstance(tw, (list, tuple)) and len(tw) >= 3:
+                    w_start = max(0.0, float(tw[1]) + t_offset)
+                    w_end = max(w_start, float(tw[2]) + t_offset)
+                    words_out.append([str(tw[0]), round(w_start, 3), round(w_end, 3)])
+            if words_out:
+                sent_item["w"] = words_out
+        client_sentences.append(sent_item)
+
+    is_word_sync = resolved_granularity == "word" or any(bool(s.get("w")) for s in client_sentences)
+    ra_sync_cls = "ra-sync-badge is-word" if is_word_sync else "ra-sync-badge"
+    ra_sync_label = "Word-by-word sync" if is_word_sync else "Sentence sync"
 
     default_tab = "readalong" if (not issues and client_sentences) else "issues"
     issues_tab_cls = "seg-tab active" if default_tab == "issues" else "seg-tab"
@@ -3447,6 +3595,7 @@ def build_proof_html(
     )
 
     state_payload = {
+        "granularity": resolved_granularity,
         "meta": {
             "title": page_title,
             "generated": generated,
@@ -3555,6 +3704,7 @@ def build_proof_html(
         f'<section id="view-readalong" class="{ra_view_cls.strip()}">\n'
         '<div class="toolbar">'
         '<div id="ra-chapters" class="ra-chapters"></div>'
+        f'<span class="{ra_sync_cls}" id="ra-sync-badge">{ra_sync_label}</span>'
         '<label class="toggle-chip">'
         '<span class="sw-wrap">'
         '<input type="checkbox" class="sw-input" id="ra-autoscroll" checked>'
@@ -3642,10 +3792,13 @@ def write_proof_report(
 ) -> str:
     """Write the interactive HTML proofing report for an alignment result atomically."""
     doc_hrefs = {idx: doc.href for idx, doc in enumerate(package.docs)}
+    granularity = str(report.get("granularity") or "sentence").strip().lower()
     issues = _collect_report_issues(
         package, result, tracks, asr_words, report, drift_threshold=drift_threshold
     )
-    sentences = _collect_readalong_sentences(result, tracks, doc_hrefs)
+    sentences = _collect_readalong_sentences(
+        result, tracks, doc_hrefs, granularity=granularity
+    )
 
     resolved_audio: dict[int, str]
     track_time_offsets: dict[int, float] | None = None
@@ -3679,6 +3832,7 @@ def write_proof_report(
         track_time_offsets=track_time_offsets,
         trusted_file_uris=trusted_file_uris,
         sentences=sentences,
+        granularity=granularity,
     )
     ensure_directory(os.path.dirname(os.path.abspath(path)), "proof report directory")
     write_text(path, page)

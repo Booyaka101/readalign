@@ -1064,3 +1064,79 @@ def test_proof_html_all_low_asr_empty_state_and_markdown_notice(tmp_path):
         js_file.write_text(script_match.group(1), encoding="utf-8")
         proc = subprocess.run([node, "--check", str(js_file)], capture_output=True, text=True)
         assert proc.returncode == 0, proc.stderr
+
+
+def test_proof_html_word_granularity_embeds_word_timings_and_omits_in_sentence_mode(tmp_path):
+    package, _, words, tracks, result = _prepared(tmp_path)
+    assert any(entry.word_timings for entry in result.timed)
+
+    # Word granularity embeds "w" word arrays, "granularity": "word", and Word-by-word sync badge.
+    word_report = _report(tmp_path, package, result, tracks)
+    word_report["granularity"] = "word"
+    word_html_path = tmp_path / "proof-word.html"
+    write_proof_report(
+        str(word_html_path),
+        package=package,
+        result=result,
+        tracks=tracks,
+        asr_words=words,
+        report=word_report,
+    )
+    word_html = word_html_path.read_text(encoding="utf-8")
+    assert "Word-by-word sync" in word_html
+    assert ".ra-word" in word_html
+    assert "active-word" in word_html
+    assert "requestAnimationFrame" in word_html
+    assert "cancelAnimationFrame" in word_html
+
+    word_match = re.search(
+        r'<script id="readalign-data" type="application/json">(.*?)</script>',
+        word_html,
+        re.DOTALL,
+    )
+    assert word_match is not None
+    word_payload = json.loads(word_match.group(1))
+    assert word_payload["granularity"] == "word"
+    assert word_payload["sentences"]
+    for sent in word_payload["sentences"]:
+        assert "w" in sent and len(sent["w"]) > 0
+        for item in sent["w"]:
+            assert len(item) == 3
+            assert isinstance(item[0], str)
+            assert isinstance(item[1], (int, float))
+            assert isinstance(item[2], (int, float))
+            assert item[2] >= item[1] >= 0.0
+
+    # Sentence granularity omits "w" arrays to keep HTML compact and shows Sentence sync badge.
+    sent_report = _report(tmp_path, package, result, tracks)
+    sent_report["granularity"] = "sentence"
+    sent_html_path = tmp_path / "proof-sentence.html"
+    write_proof_report(
+        str(sent_html_path),
+        package=package,
+        result=result,
+        tracks=tracks,
+        asr_words=words,
+        report=sent_report,
+    )
+    sent_html = sent_html_path.read_text(encoding="utf-8")
+    assert "Sentence sync" in sent_html
+    sent_match = re.search(
+        r'<script id="readalign-data" type="application/json">(.*?)</script>',
+        sent_html,
+        re.DOTALL,
+    )
+    assert sent_match is not None
+    sent_payload = json.loads(sent_match.group(1))
+    assert sent_payload["granularity"] == "sentence"
+    assert sent_payload["sentences"]
+    assert all("w" not in sent for sent in sent_payload["sentences"])
+
+    node = shutil.which("node")
+    if node:
+        script_match = re.search(r"<script>(.*?)</script>", word_html, re.DOTALL)
+        assert script_match is not None
+        js_file = tmp_path / "word-hl-check.js"
+        js_file.write_text(script_match.group(1), encoding="utf-8")
+        proc = subprocess.run([node, "--check", str(js_file)], capture_output=True, text=True)
+        assert proc.returncode == 0, proc.stderr
