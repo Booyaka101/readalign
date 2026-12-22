@@ -231,3 +231,162 @@ def test_transcribe_track_sanitizes_word_bounds_for_cache(monkeypatch, tmp_path)
     asr._store_cached(str(cache), "k", words, "en", log=lambda *_: None)
     loaded = asr._load_cached(str(cache), "k")
     assert loaded == (words, "en")
+
+
+def test_pick_backend_and_validation(monkeypatch):
+    monkeypatch.setattr(asr.sys, "platform", "darwin")
+    monkeypatch.setattr(asr.platform, "machine", lambda: "arm64")
+    monkeypatch.setattr(asr, "_mlx_available", lambda: True)
+    assert asr.pick_backend("auto") == "mlx"
+    monkeypatch.setattr(asr, "_mlx_available", lambda: False)
+    assert asr.pick_backend("auto") == "faster-whisper"
+    monkeypatch.setattr(asr.sys, "platform", "linux")
+    monkeypatch.setattr(asr, "_mlx_available", lambda: True)
+    assert asr.pick_backend("auto") == "faster-whisper"
+    assert asr.pick_backend("mlx") == "mlx"
+    assert asr.pick_backend("faster-whisper") == "faster-whisper"
+    with pytest.raises(ValueError, match="unsupported ASR backend"):
+        asr.pick_backend("unknown")
+    with pytest.raises(ValueError, match="batch_size must be >= 1"):
+        asr.transcribe_tracks(make_tracks([10.0]), model_name="tiny", batch_size=0)
+
+
+def test_mlx_backend_missing_dependency_raises_dependency_error(monkeypatch):
+    import sys
+
+    monkeypatch.setitem(sys.modules, "mlx_whisper", None)
+    with pytest.raises(DependencyError, match="mlx-whisper") as caught:
+        asr.transcribe_tracks(
+            make_tracks([10.0]), model_name="tiny", backend="mlx", log=lambda *_: None
+        )
+    assert caught.value.exit_code == 1
+
+
+def test_mlx_backend_transcribes_and_sanitizes(monkeypatch, tmp_path):
+    import sys
+    from types import SimpleNamespace
+
+    from readalign import audio
+
+    calls = []
+
+    def fake_transcribe(arr, **kwargs):
+        calls.append(kwargs)
+        return {
+            "language": "ja",
+            "segments": [
+                {
+                    "words": [
+                        {"word": " こんにちは ", "start": -0.05, "end": 0.4, "probability": None},
+                        {"word": "世界", "start": 0.5, "end": 0.3, "probability": 1.4},
+                        {"word": "missing", "start": None, "end": 1.0, "probability": 0.8},
+                    ]
+                }
+            ],
+        }
+
+    monkeypatch.setitem(sys.modules, "mlx_whisper", SimpleNamespace(transcribe=fake_transcribe))
+    tracks = one_track(tmp_path)
+    tracks[0].wav_path = str(tmp_path / "part001.wav")
+    monkeypatch.setattr(audio, "plan_windows", lambda track, max_s: [(0.0, track.duration)])
+    monkeypatch.setattr(asr, "read_wav_segment", lambda *_: [0.0])
+
+    words, info = asr.transcribe_tracks(
+        tracks, model_name="mlx-community/whisper-tiny-mlx", backend="mlx", batch_size=4,
+        log=lambda *_: None,
+    )
+    assert calls[0]["word_timestamps"] is True
+    assert calls[0]["path_or_hf_repo"] == "mlx-community/whisper-tiny-mlx"
+    assert [(w.text, w.start, w.end, w.probability) for w in words] == [
+        ("こんにちは", 0.0, 0.4, 1.0),
+        ("世界", 0.5, 0.5, 1.0),
+    ]
+    assert info["backend"] == "mlx"
+    assert info["device"] == "mlx"
+    assert info["batch_size"] == 1
+    assert info["language"] == "ja"
+
+
+def test_batched_whisper_pipeline_used_and_recorded(monkeypatch, tmp_path):
+    import sys
+    from types import SimpleNamespace
+
+    from readalign import audio
+
+    seen = {}
+
+    class FakePipeline:
+        def __init__(self, model):
+            seen["model"] = model
+
+        def transcribe(self, _audio, **kwargs):
+            seen["kwargs"] = kwargs
+            seg = SimpleNamespace(
+                words=[SimpleNamespace(word="hi", start=0.1, end=0.3, probability=0.9)]
+            )
+            return [seg], SimpleNamespace(language="en")
+
+    base_model = object()
+    monkeypatch.setitem(
+        sys.modules, "faster_whisper", SimpleNamespace(BatchedInferencePipeline=FakePipeline)
+    )
+    monkeypatch.setattr(asr, "pick_device", lambda requested: ("cpu", "int8"))
+    monkeypatch.setattr(asr, "load_model", lambda *a: base_model)
+    monkeypatch.setattr(audio, "plan_windows", lambda track, max_s: [(0.0, track.duration)])
+    monkeypatch.setattr(asr, "read_wav_segment", lambda *_: b"")
+
+    tracks = one_track(tmp_path)
+    tracks[0].wav_path = str(tmp_path / "part001.wav")
+    words, info = asr.transcribe_tracks(
+        tracks, model_name="tiny", backend="faster-whisper", batch_size=8, log=lambda *_: None
+    )
+    assert seen["model"] is base_model
+    assert seen["kwargs"]["batch_size"] == 8
+    assert [w.text for w in words] == ["hi"]
+    assert info["backend"] == "faster-whisper"
+    assert info["batch_size"] == 8
+
+
+def test_batched_whisper_falls_back_when_pipeline_unavailable(monkeypatch, tmp_path, capsys):
+    import sys
+    from types import SimpleNamespace
+
+    from readalign import audio
+
+    seen = {}
+
+    class FakeModel:
+        def transcribe(self, _audio, **kwargs):
+            seen["kwargs"] = kwargs
+            seg = SimpleNamespace(
+                words=[SimpleNamespace(word="hi", start=0.1, end=0.3, probability=0.9)]
+            )
+            return [seg], SimpleNamespace(language="en")
+
+    # Module without BatchedInferencePipeline simulates older faster-whisper.
+    monkeypatch.setitem(sys.modules, "faster_whisper", SimpleNamespace())
+    monkeypatch.setattr(asr, "pick_device", lambda requested: ("cpu", "int8"))
+    monkeypatch.setattr(asr, "load_model", lambda *a: FakeModel())
+    monkeypatch.setattr(audio, "plan_windows", lambda track, max_s: [(0.0, track.duration)])
+    monkeypatch.setattr(asr, "read_wav_segment", lambda *_: b"")
+
+    tracks = one_track(tmp_path)
+    tracks[0].wav_path = str(tmp_path / "part001.wav")
+    words, info = asr.transcribe_tracks(
+        tracks, model_name="tiny", backend="faster-whisper", batch_size=4, log=print
+    )
+    assert "batch_size" not in seen["kwargs"]
+    assert [w.text for w in words] == ["hi"]
+    assert info["batch_size"] == 1
+    assert "batched_fallback" in info
+    assert "falling back to batch_size=1" in capsys.readouterr().out
+
+
+def test_cache_key_accounts_for_backend_and_batch_size(tmp_path):
+    track = one_track(tmp_path)[0]
+    base = asr._cache_key(track, "tiny", None, True, 5, 3600.0)
+    assert asr._cache_key(
+        track, "tiny", None, True, 5, 3600.0, backend="faster-whisper", batch_size=1
+    ) == base
+    assert asr._cache_key(track, "tiny", None, True, 5, 3600.0, backend="mlx") != base
+    assert asr._cache_key(track, "tiny", None, True, 5, 3600.0, batch_size=4) != base
