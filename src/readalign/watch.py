@@ -260,7 +260,7 @@ def run_watch(
                         )
                         exhausted = prev_failure_count > max_retries
                         already_retried = fp_key in retried_this_run
-                        if (exhausted and (not retry_failed or already_retried)):
+                        if exhausted and (not retry_failed or already_retried):
                             if once:
                                 skipped.append(book_id)
                             continue

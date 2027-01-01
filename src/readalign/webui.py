@@ -1515,6 +1515,8 @@ class StudioState:
         out_raw = _strip_outer_quotes(str(payload.get("out_path") or ""))
         if out_raw:
             out_path = os.path.abspath(os.path.expanduser(out_raw))
+            if os.path.isdir(out_path):
+                raise InputError(f"Output path points at a directory: {out_path}")
         else:
             stem = os.path.splitext(os.path.basename(epub_path))[0]
             out_path = os.path.join(os.path.dirname(epub_path), f"{stem}-patched.epub")
@@ -1644,36 +1646,28 @@ class _StudioHandler(RangeFileMixin, BaseHTTPRequestHandler):
             return
 
         if req_path == "/api/check":
-            body = self._read_json_body()
-            if body is None:
-                return
-            try:
-                findings = self.server.state.run_check(body)
-            except ReadAlignError as exc:
-                self.send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
-                return
-            except Exception as exc:
-                self.send_json({"error": str(exc)}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
-                return
-            self.send_json(findings)
+            self._handle_tool_post(self.server.state.run_check)
             return
 
         if req_path == "/api/patch":
-            body = self._read_json_body()
-            if body is None:
-                return
-            try:
-                result = self.server.state.run_patch(body)
-            except ReadAlignError as exc:
-                self.send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
-                return
-            except Exception as exc:
-                self.send_json({"error": str(exc)}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
-                return
-            self.send_json(result)
+            self._handle_tool_post(self.server.state.run_patch)
             return
 
         self.send_json({"error": "Endpoint not found."}, status=HTTPStatus.NOT_FOUND)
+
+    def _handle_tool_post(self, action: Callable[[dict[str, Any]], dict[str, Any]]) -> None:
+        body = self._read_json_body()
+        if body is None:
+            return
+        try:
+            payload = action(body)
+        except ReadAlignError as exc:
+            self.send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+            return
+        except Exception as exc:
+            self.send_json({"error": str(exc)}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
+            return
+        self.send_json(payload)
 
     def _handle_upload(self, query: dict[str, list[str]]) -> None:
         session = (query.get("session") or [""])[0]
@@ -4505,7 +4499,8 @@ _STUDIO_JS = r"""
           var lines = [
             "Result: " + (d.ok ? "OK" : "ISSUES FOUND"),
             "Overlays: " + (d.overlays !== undefined ? d.overlays : "-") +
-              " | Sentences: " + (d.sentences !== undefined ? d.sentences : "-")
+              " | Sentences: " + (d.sentences !== undefined ? d.sentences : "-") +
+              (d.clips !== undefined ? " | Clips: " + d.clips : "")
           ];
           if (errs.length) { lines.push("Errors: " + errs.join("; ")); }
           if (warns.length) { lines.push("Warnings: " + warns.join("; ")); }
