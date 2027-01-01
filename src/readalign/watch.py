@@ -57,16 +57,22 @@ def _save_state(path: str, state: dict) -> None:
     write_text(path, json.dumps(state, ensure_ascii=False, indent=2) + "\n")
 
 
-def _files_for_target(epub: str, audio_target: str) -> list[str]:
+def _files_for_target(epub: str, audio_target: str, *, direct_only: bool = False) -> list[str]:
     paths = [epub]
     if os.path.isfile(audio_target):
         paths.append(audio_target)
     elif os.path.isdir(audio_target):
-        for root, dirs, files in os.walk(audio_target):
-            dirs[:] = sorted(name for name in dirs if not name.startswith("."))
-            for name in files:
-                if not name.startswith(".") and is_audio_file(name):
-                    paths.append(os.path.join(root, name))
+        if direct_only:
+            for name in sorted(os.listdir(audio_target)):
+                full = os.path.join(audio_target, name)
+                if not name.startswith(".") and os.path.isfile(full) and is_audio_file(name):
+                    paths.append(full)
+        else:
+            for root, dirs, files in os.walk(audio_target):
+                dirs[:] = sorted(name for name in dirs if not name.startswith("."))
+                for name in files:
+                    if not name.startswith(".") and is_audio_file(name):
+                        paths.append(os.path.join(root, name))
     return sorted(paths)
 
 
@@ -88,7 +94,9 @@ def _scan_candidates(in_dir: str, out_dir: str) -> list[_Candidate]:
     candidates: list[_Candidate] = []
     used_ids: set[str] = set()
 
-    def build_candidate(stem: str, epub: str, audio: str) -> _Candidate:
+    def build_candidate(
+        stem: str, epub: str, audio: str, *, direct_only: bool = False
+    ) -> _Candidate:
         book_id = make_book_id(stem)
         candidate_id = book_id
         suffix = 2
@@ -96,7 +104,7 @@ def _scan_candidates(in_dir: str, out_dir: str) -> list[_Candidate]:
             candidate_id = f"{book_id}-{suffix}"
             suffix += 1
         used_ids.add(candidate_id.casefold())
-        files = _files_for_target(epub, audio)
+        files = _files_for_target(epub, audio, direct_only=direct_only)
         fp, latest_mtime = _fingerprint(in_dir, files)
         out_path = os.path.abspath(os.path.join(out_dir, f"{candidate_id}-readalong.epub"))
         report_path = os.path.abspath(os.path.join(out_dir, f"{candidate_id}-report.json"))
@@ -143,8 +151,18 @@ def _scan_candidates(in_dir: str, out_dir: str) -> list[_Candidate]:
         chosen_epub = _prefer_folder_epub(sub_epubs, os.path.basename(root))
         candidates.append(build_candidate(os.path.basename(root), chosen_epub, audio_target))
 
-    for stem, epub, audio in pair_stem_files(flat_epubs, flat_audios):
-        candidates.append(build_candidate(stem, epub, audio))
+    if len(flat_epubs) >= 2:
+        for stem, epub, audio in pair_stem_files(flat_epubs, flat_audios):
+            candidates.append(build_candidate(stem, epub, audio))
+    elif len(flat_epubs) == 1 and flat_audios:
+        epub = flat_epubs[0]
+        stem = os.path.splitext(os.path.basename(epub))[0]
+        if len(flat_audios) == 1:
+            candidates.append(build_candidate(stem, epub, flat_audios[0]))
+        else:
+            # Keep root multi-track discovery scoped to direct root files so unrelated
+            # per-book subdirectories under in_dir are never folded into this book.
+            candidates.append(build_candidate(stem, epub, in_root, direct_only=True))
 
     return candidates
 
@@ -175,6 +193,8 @@ def run_watch(
     poll_seconds: float = 5.0,
     settle_seconds: float = 3.0,
     once: bool = False,
+    max_retries: int = 2,
+    retry_failed: bool = False,
     build_fn: Callable[[BatchJob], object] | None = None,
     state_path: str | None = None,
     log: Callable[..., object] | None = print,
@@ -186,6 +206,8 @@ def run_watch(
         raise InputError("poll_seconds must be positive")
     if settle_seconds < 0:
         raise InputError("settle_seconds must be non-negative")
+    if isinstance(max_retries, bool) or max_retries < 0:
+        raise InputError("max_retries must be a non-negative integer")
 
     ensure_directory(out_dir, "output directory")
     resolved_state = (
@@ -205,6 +227,7 @@ def run_watch(
     skipped: list[str] = []
     failed: list[dict] = []
     pending: list[str] = []
+    retried_this_run: set[tuple[str, str]] = set()
 
     with suppress(KeyboardInterrupt):
         while True:
@@ -215,13 +238,38 @@ def run_watch(
 
             for candidate in candidates:
                 book_id = candidate.job.book_id
+                fp_key = (book_id, candidate.fingerprint)
                 existing = processed_map.get(book_id)
-                if isinstance(existing, dict) and existing.get("fingerprint") == (
-                    candidate.fingerprint
-                ):
-                    if once:
-                        skipped.append(book_id)
-                    continue
+                same_fp = (
+                    isinstance(existing, dict)
+                    and existing.get("fingerprint") == candidate.fingerprint
+                )
+                prev_failure_count = 0
+                if same_fp:
+                    status = existing.get("status")
+                    if status == "ok":
+                        if once:
+                            skipped.append(book_id)
+                        continue
+                    if status == "failed":
+                        raw_count = existing.get("failure_count")
+                        prev_failure_count = (
+                            raw_count
+                            if isinstance(raw_count, int) and not isinstance(raw_count, bool)
+                            else 1
+                        )
+                        exhausted = prev_failure_count > max_retries
+                        already_retried = fp_key in retried_this_run
+                        if exhausted and (not retry_failed or already_retried):
+                            if once:
+                                skipped.append(book_id)
+                            continue
+                        if retry_failed and exhausted:
+                            retried_this_run.add(fp_key)
+                    else:
+                        if once:
+                            skipped.append(book_id)
+                        continue
 
                 if not _is_settled(
                     candidate,
@@ -255,10 +303,12 @@ def run_watch(
                     seen.pop(book_id, None)
                     emit(f"watch: built {candidate.job.out}")
                 else:
+                    failure_count = prev_failure_count + 1
                     entry = {
                         "book_id": book_id,
                         "exit_code": code,
                         "error": error or f"exit code {code}",
+                        "failure_count": failure_count,
                     }
                     failed.append(entry)
                     processed_map[book_id] = {
@@ -268,11 +318,15 @@ def run_watch(
                         "status": "failed",
                         "exit_code": code,
                         "error": entry["error"],
+                        "failure_count": failure_count,
                         "timestamp": timestamp,
                     }
                     _save_state(resolved_state, state)
                     seen.pop(book_id, None)
-                    emit(f"watch: failed {book_id}: {entry['error']}")
+                    emit(
+                        f"watch: failed {book_id} (attempt {failure_count}/{max_retries + 1}): "
+                        f"{entry['error']}"
+                    )
 
             if once:
                 break

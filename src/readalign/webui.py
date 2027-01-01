@@ -32,11 +32,20 @@ from urllib.parse import parse_qs, quote, unquote, urlparse
 from urllib.request import url2pathname
 
 from . import __version__
-from .api import BuildOptions, ProofOptions, build_book, proof_book
+from .api import (
+    BuildOptions,
+    PatchOptions,
+    ProofOptions,
+    build_book,
+    check_book,
+    patch_book,
+    proof_book,
+)
 from .audio import AUDIO_EXTENSIONS, DRM_EXTENSIONS, natural_key
 from .doctor import diagnose_environment, format_doctor_report
 from .errors import InputError, ReadAlignError
 from .fs import atomic_output, ensure_directory, is_within
+from .package import build_highlight_css
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_STUDIO_PORT = 8780
@@ -731,6 +740,127 @@ def _strip_outer_quotes(raw: str) -> str:
     return cleaned
 
 
+def _parse_choice(
+    payload: dict[str, Any], key: str, allowed: tuple[str, ...], default: str
+) -> str:
+    raw = str(payload.get(key) or default).strip().lower() or default
+    if raw not in allowed:
+        choices = ", ".join(allowed)
+        raise InputError(f"{key} must be one of: {choices}.")
+    return raw
+
+
+def _parse_bounded_float(
+    payload: dict[str, Any],
+    key: str,
+    default: float,
+    *,
+    min_value: float | None = None,
+    max_value: float | None = None,
+    strict_min: bool = False,
+) -> float:
+    raw = payload.get(key, default)
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return default
+    if isinstance(raw, bool):
+        raise InputError(f"{key} must be a number.")
+    try:
+        value = float(raw)
+    except (TypeError, ValueError) as exc:
+        raise InputError(f"{key} must be a number.") from exc
+    if not math.isfinite(value):
+        raise InputError(f"{key} must be a finite number.")
+    if min_value is not None and (value <= min_value if strict_min else value < min_value):
+        qualifier = "positive" if (strict_min and min_value == 0) else f">= {min_value}"
+        raise InputError(f"{key} must be {qualifier}.")
+    if max_value is not None and value > max_value:
+        raise InputError(f"{key} must be <= {max_value}.")
+    return value
+
+
+def _parse_positive_int(payload: dict[str, Any], key: str, default: int) -> int:
+    raw = payload.get(key, default)
+    if isinstance(raw, bool):
+        raise InputError(f"{key} must be a positive integer.")
+    try:
+        value = int(raw)
+    except (TypeError, ValueError) as exc:
+        raise InputError(f"{key} must be a positive integer.") from exc
+    if isinstance(raw, float) and not raw.is_integer():
+        raise InputError(f"{key} must be a positive integer.")
+    if value < 1:
+        raise InputError(f"{key} must be a positive integer.")
+    return value
+
+
+def _parse_preset(payload: dict[str, Any], *, key: str = "preset") -> tuple[str | None, bool]:
+    preset_raw = str(payload.get(key) or "standard").strip().lower()
+    if preset_raw in {"standard", "", "none"}:
+        return None, bool(payload.get("accessibility_metadata", False))
+    if preset_raw == "apple-books":
+        return "apple-books", True
+    raise InputError(f"Unsupported format preset '{preset_raw}'.")
+
+
+def _resolve_local_path(
+    raw_value: Any,
+    label: str,
+    *,
+    required: bool = True,
+    expect_file: bool = False,
+    suffix: str | None = None,
+) -> str | None:
+    cleaned = _strip_outer_quotes(str(raw_value or ""))
+    if not cleaned:
+        if required:
+            raise InputError(f"Enter the local path to {label}.")
+        return None
+    resolved = os.path.abspath(os.path.expanduser(cleaned))
+    if expect_file:
+        if not os.path.isfile(resolved):
+            raise InputError(f"{label} file not found: {resolved}")
+    elif not os.path.exists(resolved):
+        raise InputError(f"{label} path not found: {resolved}")
+    if suffix and os.path.splitext(resolved)[1].lower() != suffix:
+        raise InputError(
+            f"Expected a {suffix} file for {label}, got '{os.path.basename(resolved)}'."
+        )
+    return resolved
+
+
+def _parse_common_package_options(payload: dict[str, Any]) -> dict[str, Any]:
+    granularity = _parse_choice(payload, "granularity", ("sentence", "word"), "sentence")
+    preset, a11y = _parse_preset(payload)
+    audio_format = _parse_choice(payload, "audio_format", ("auto", "mp3", "aac"), "auto")
+    split_chapters = _parse_choice(
+        payload, "split_chapters", ("auto", "always", "never"), "auto"
+    )
+    max_track_minutes = _parse_bounded_float(
+        payload, "max_track_minutes", 45.0, min_value=0.0
+    )
+    highlight_color = str(payload.get("highlight_color") or "").strip() or None
+    if highlight_color is not None:
+        build_highlight_css(color=highlight_color)
+    narrator = str(payload.get("narrator") or "").strip() or None
+    language = str(payload.get("language") or "").strip() or None
+    raw_skip = payload.get("skip_doc")
+    if raw_skip is None:
+        raw_skip = payload.get("skip_docs")
+    skip_doc = _parse_skip_docs(raw_skip)
+    return {
+        "granularity": granularity,
+        "preset": preset,
+        "accessibility_metadata": a11y,
+        "audio_format": audio_format,
+        "split_chapters": split_chapters,
+        "max_track_minutes": max_track_minutes,
+        "highlight_color": highlight_color,
+        "narrator": narrator,
+        "language": language,
+        "skip_doc": skip_doc,
+    }
+
+
 def _resolve_coverage_rate(cov: dict[str, Any]) -> float | None:
     rate = cov.get("coverage_rate")
     if rate is not None:
@@ -895,6 +1025,8 @@ class StudioState:
         doctor_fn: Callable[[], dict[str, Any]] = diagnose_environment,
         build_runner: Callable[..., Any] = build_book,
         proof_runner: Callable[..., Any] = proof_book,
+        check_runner: Callable[..., dict[str, Any]] = check_book,
+        patch_runner: Callable[..., dict[str, Any]] = patch_book,
         sample_dir: str | None = None,
     ) -> None:
         self._owns_workspace = workspace_dir is None
@@ -911,6 +1043,8 @@ class StudioState:
         self.doctor_fn = doctor_fn
         self.build_runner = build_runner
         self.proof_runner = proof_runner
+        self.check_runner = check_runner
+        self.patch_runner = patch_runner
         self.sample_dir = sample_dir
         self.session_token = secrets.token_urlsafe(24)
 
@@ -1034,83 +1168,34 @@ class StudioState:
             audio_path = os.path.join(self.uploads_root, session, "audio")
             media_roots = _normalize_roots([audio_path])
         else:
-            epub_raw = _strip_outer_quotes(str(payload.get("epub_path") or ""))
-            audio_raw = _strip_outer_quotes(str(payload.get("audio_path") or ""))
-            if not epub_raw:
-                raise InputError("Enter the local path to an EPUB file.")
-            if not audio_raw:
-                raise InputError("Enter the local path to an audio file or folder.")
-            epub_path = os.path.abspath(os.path.expanduser(epub_raw))
-            audio_path = os.path.abspath(os.path.expanduser(audio_raw))
-            if not os.path.isfile(epub_path):
-                raise InputError(f"EPUB file not found: {epub_path}")
-            if not os.path.exists(audio_path):
-                raise InputError(f"Audio path not found: {audio_path}")
+            epub_path = _resolve_local_path(
+                payload.get("epub_path"), "EPUB", expect_file=True
+            )
+            audio_path = _resolve_local_path(payload.get("audio_path"), "audio")
+            assert epub_path is not None and audio_path is not None
             media_roots = _normalize_roots([audio_path])
 
         model = str(payload.get("model") or "large-v3-turbo").strip() or "large-v3-turbo"
-        granularity = str(payload.get("granularity") or "sentence").strip().lower()
-        if granularity not in {"sentence", "word"}:
-            raise InputError("granularity must be 'sentence' or 'word'.")
-
-        preset_raw = str(payload.get("preset") or "standard").strip().lower()
-        if preset_raw in {"standard", "", "none"}:
-            preset: str | None = None
-            a11y = bool(payload.get("accessibility_metadata", False))
-        elif preset_raw == "apple-books":
-            preset = "apple-books"
-            a11y = True
-        else:
-            raise InputError(f"Unsupported format preset '{preset_raw}'.")
-
+        common = _parse_common_package_options(payload)
+        asr_backend = _parse_choice(
+            payload, "asr_backend", ("auto", "faster-whisper", "mlx"), "auto"
+        )
+        device = _parse_choice(payload, "device", ("auto", "cuda", "cpu"), "auto")
+        chapters_path = _resolve_local_path(
+            payload.get("chapters"), "chapters JSON", required=False, expect_file=True
+        )
         proof_report = bool(payload.get("proof_report", True))
-        language_raw = str(payload.get("language") or "").strip()
-        language = language_raw or None
-
-        daw = str(payload.get("daw") or "reaper").strip().lower()
-        if daw not in {"reaper", "audition", "protools"}:
-            raise InputError("daw must be 'reaper', 'audition', or 'protools'.")
-
-        raw_pause = payload.get("long_pause_seconds", 2.5)
-        if isinstance(raw_pause, bool):
-            raise InputError("long_pause_seconds must be a number.")
-        try:
-            long_pause_seconds = float(raw_pause)
-        except (TypeError, ValueError) as exc:
-            raise InputError("long_pause_seconds must be a number.") from exc
-        if not math.isfinite(long_pause_seconds) or long_pause_seconds <= 0:
-            raise InputError("long_pause_seconds must be positive.")
-
+        daw = _parse_choice(payload, "daw", ("reaper", "audition", "protools"), "reaper")
+        long_pause_seconds = _parse_bounded_float(
+            payload, "long_pause_seconds", 2.5, min_value=0.0, strict_min=True
+        )
         include_low_conf = bool(payload.get("include_low_confidence", False))
-        if include_low_conf:
-            min_confidence = 0.0
-        else:
-            raw_min_conf = payload.get("min_confidence", 0.75)
-            if isinstance(raw_min_conf, bool):
-                raise InputError("min_confidence must be a number between 0 and 1.")
-            try:
-                min_confidence = float(raw_min_conf)
-            except (TypeError, ValueError) as exc:
-                raise InputError("min_confidence must be a number between 0 and 1.") from exc
-            if not math.isfinite(min_confidence) or not 0.0 <= min_confidence <= 1.0:
-                raise InputError("min_confidence must be between 0 and 1.")
-
-        raw_batch = payload.get("batch_size", 1)
-        if isinstance(raw_batch, bool):
-            raise InputError("batch_size must be a positive integer.")
-        try:
-            batch_size = int(raw_batch)
-        except (TypeError, ValueError) as exc:
-            raise InputError("batch_size must be a positive integer.") from exc
-        if isinstance(raw_batch, float) and not raw_batch.is_integer():
-            raise InputError("batch_size must be a positive integer.")
-        if batch_size < 1:
-            raise InputError("batch_size must be a positive integer.")
-
-        raw_skip = payload.get("skip_doc")
-        if raw_skip is None:
-            raw_skip = payload.get("skip_docs")
-        skip_doc = _parse_skip_docs(raw_skip)
+        # Preserve min_confidence even when include_low_confidence is enabled so low-ASR
+        # guesses remain tagged in proof.html and pickups.md while included in exports.
+        min_confidence = _parse_bounded_float(
+            payload, "min_confidence", 0.75, min_value=0.0, max_value=1.0
+        )
+        batch_size = _parse_positive_int(payload, "batch_size", 1)
 
         aligner_raw = str(payload.get("aligner") or "").strip().lower()
         if aligner_raw in {"", "none"}:
@@ -1142,16 +1227,24 @@ class StudioState:
             media_roots=media_roots,
             options={
                 "model": model,
-                "granularity": granularity,
-                "preset": preset or "standard",
-                "accessibility_metadata": a11y,
+                "granularity": common["granularity"],
+                "preset": common["preset"] or "standard",
+                "accessibility_metadata": common["accessibility_metadata"],
+                "audio_format": common["audio_format"],
+                "split_chapters": common["split_chapters"],
+                "max_track_minutes": common["max_track_minutes"],
+                "highlight_color": common["highlight_color"],
+                "narrator": common["narrator"],
+                "asr_backend": asr_backend,
+                "device": device,
+                "chapters": chapters_path,
                 "proof_report": proof_report,
-                "language": language,
+                "language": common["language"],
                 "daw": daw,
                 "long_pause_seconds": long_pause_seconds,
                 "min_confidence": min_confidence,
                 "include_low_confidence": include_low_conf,
-                "skip_doc": skip_doc,
+                "skip_doc": common["skip_doc"],
                 "batch_size": batch_size,
                 "aligner": aligner,
             },
@@ -1229,12 +1322,20 @@ class StudioState:
             report=report_path,
             model=opts["model"],
             language=opts["language"],
+            asr_backend=opts.get("asr_backend", "auto"),
+            device=opts.get("device", "auto"),
             batch_size=opts["batch_size"],
+            narrator=opts.get("narrator"),
             aligner=opts.get("aligner"),
             granularity=opts["granularity"],
+            highlight_color=opts.get("highlight_color"),
             accessibility_metadata=opts["accessibility_metadata"],
             preset=None if opts["preset"] == "standard" else opts["preset"],
             skip_doc=tuple(opts["skip_doc"]),
+            chapters=opts.get("chapters"),
+            audio_format=opts.get("audio_format", "auto"),
+            split_chapters=opts.get("split_chapters", "auto"),
+            max_track_minutes=opts.get("max_track_minutes", 45.0),
             proof_report=proof_html_path,
         )
         err_writer = _DualLogWriter(lambda line: log(line))
@@ -1279,6 +1380,29 @@ class StudioState:
         if report_entry:
             artifacts.append(report_entry)
 
+        sidecars_dir = os.path.join(job.out_dir, f"{stem}-readalong-sidecars")
+        if os.path.isdir(sidecars_dir):
+            align_entry = _artifact_entry(
+                job.job_id,
+                job.out_dir,
+                os.path.join(sidecars_dir, "align.json"),
+                kind="align_json",
+                label="Alignment JSON (sidecar)",
+            )
+            if align_entry:
+                artifacts.append(align_entry)
+            for name in sorted(os.listdir(sidecars_dir), key=natural_key):
+                if name.lower().endswith(".vtt"):
+                    vtt_entry = _artifact_entry(
+                        job.job_id,
+                        job.out_dir,
+                        os.path.join(sidecars_dir, name),
+                        kind="sidecar_vtt",
+                        label=f"WebVTT ({name})",
+                    )
+                    if vtt_entry:
+                        artifacts.append(vtt_entry)
+
         warning: str | None = None
         if exit_code == 0:
             status = "succeeded"
@@ -1310,8 +1434,11 @@ class StudioState:
             out_dir=job.out_dir,
             model=opts["model"],
             language=opts["language"],
+            asr_backend=opts.get("asr_backend", "auto"),
+            device=opts.get("device", "auto"),
             batch_size=opts["batch_size"],
             skip_doc=tuple(opts["skip_doc"]),
+            chapters=opts.get("chapters"),
             long_pause_seconds=opts["long_pause_seconds"],
             min_confidence=opts["min_confidence"],
             daw=opts["daw"],
@@ -1358,6 +1485,62 @@ class StudioState:
             job.artifacts = artifacts
             job.proof_url = proof_url
             job.finished_at = time.time()
+
+    def run_check(self, payload: dict[str, Any]) -> dict[str, Any]:
+        epub_path = _resolve_local_path(
+            payload.get("epub_path"), "EPUB", expect_file=True, suffix=".epub"
+        )
+        assert epub_path is not None
+        probe_audio = bool(payload.get("probe_audio", True))
+        preset, preset_a11y = _parse_preset(payload)
+        accessibility = bool(payload.get("accessibility", False)) or (
+            preset_a11y if preset is not None else False
+        )
+        return self.check_runner(
+            epub_path,
+            probe_audio=probe_audio,
+            accessibility=accessibility,
+            preset=preset,
+        )
+
+    def run_patch(self, payload: dict[str, Any]) -> dict[str, Any]:
+        epub_path = _resolve_local_path(
+            payload.get("epub_path"), "EPUB", expect_file=True, suffix=".epub"
+        )
+        audio_path = _resolve_local_path(payload.get("audio_path"), "audio")
+        align_path = _resolve_local_path(
+            payload.get("align_path"), "align.json", expect_file=True, suffix=".json"
+        )
+        assert epub_path is not None and audio_path is not None and align_path is not None
+        out_raw = _strip_outer_quotes(str(payload.get("out_path") or ""))
+        if out_raw:
+            out_path = os.path.abspath(os.path.expanduser(out_raw))
+            if os.path.isdir(out_path):
+                raise InputError(f"Output path points at a directory: {out_path}")
+        else:
+            stem = os.path.splitext(os.path.basename(epub_path))[0]
+            out_path = os.path.join(os.path.dirname(epub_path), f"{stem}-patched.epub")
+        common = _parse_common_package_options(payload)
+        options = PatchOptions(
+            epub=epub_path,
+            audio=audio_path,
+            align=align_path,
+            out=out_path,
+            audio_format=common["audio_format"],
+            split_chapters=common["split_chapters"],
+            max_track_minutes=common["max_track_minutes"],
+            granularity=common["granularity"],
+            narrator=common["narrator"],
+            highlight_color=common["highlight_color"],
+            accessibility_metadata=common["accessibility_metadata"],
+            preset=common["preset"],
+            skip_doc=tuple(common["skip_doc"]),
+            language=common["language"],
+            prefer_clip_times=bool(payload.get("prefer_clip_times", False)),
+        )
+        logs: list[str] = []
+        summary = self.patch_runner(options, log=logs.append)
+        return {"ok": True, "output": out_path, "summary": summary, "logs": logs}
 
 
 class _StudioHandler(RangeFileMixin, BaseHTTPRequestHandler):
@@ -1462,7 +1645,29 @@ class _StudioHandler(RangeFileMixin, BaseHTTPRequestHandler):
             self.send_json(job.to_dict(), status=HTTPStatus.ACCEPTED)
             return
 
+        if req_path == "/api/check":
+            self._handle_tool_post(self.server.state.run_check)
+            return
+
+        if req_path == "/api/patch":
+            self._handle_tool_post(self.server.state.run_patch)
+            return
+
         self.send_json({"error": "Endpoint not found."}, status=HTTPStatus.NOT_FOUND)
+
+    def _handle_tool_post(self, action: Callable[[dict[str, Any]], dict[str, Any]]) -> None:
+        body = self._read_json_body()
+        if body is None:
+            return
+        try:
+            payload = action(body)
+        except ReadAlignError as exc:
+            self.send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+            return
+        except Exception as exc:
+            self.send_json({"error": str(exc)}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
+            return
+        self.send_json(payload)
 
     def _handle_upload(self, query: dict[str, list[str]]) -> None:
         session = (query.get("session") or [""])[0]
@@ -1710,6 +1915,8 @@ def create_studio_server(
     doctor_fn: Callable[[], dict[str, Any]] = diagnose_environment,
     build_runner: Callable[..., Any] = build_book,
     proof_runner: Callable[..., Any] = proof_book,
+    check_runner: Callable[..., dict[str, Any]] = check_book,
+    patch_runner: Callable[..., dict[str, Any]] = patch_book,
     sample_dir: str | None = None,
 ) -> StudioServer:
     """Create a local-only Studio Web Workbench server with automatic free-port fallback."""
@@ -1722,6 +1929,8 @@ def create_studio_server(
         doctor_fn=doctor_fn,
         build_runner=build_runner,
         proof_runner=proof_runner,
+        check_runner=check_runner,
+        patch_runner=patch_runner,
         sample_dir=sample_dir,
     )
     try:
@@ -2499,6 +2708,51 @@ details.adv-drawer[open] .adv-chevron {
   display: grid;
   grid-template-columns: 1fr 96px;
   gap: 9px;
+}
+.adv-pair-even {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 9px;
+}
+.tool-divider {
+  height: 1px;
+  background: var(--border);
+  margin: 4px 0;
+}
+.tool-heading {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--ink-3);
+}
+.tool-result {
+  margin: 0;
+  padding: 8px 10px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: var(--ink-2);
+  max-height: 150px;
+  overflow-y: auto;
+}
+.tool-result.is-ok { border-left: 2px solid var(--forest); color: var(--forest-ink); }
+.tool-result.is-err { border-left: 2px solid var(--crimson); color: var(--crimson-ink); }
+.sidecars-drawer {
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-subtle);
+  padding: 8px 14px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+  flex-shrink: 0;
 }
 
 /* Sticky Rail Footer */
@@ -3887,6 +4141,7 @@ _STUDIO_JS = r"""
   var completedWarningEl = document.getElementById("completed-warning");
   var completedLogDrawer = document.getElementById("completed-log-drawer");
   var completedLogEl = document.getElementById("completed-log");
+  var completedSidecarsDrawer = document.getElementById("completed-sidecars-drawer");
   var noProofWrap = document.getElementById("no-proof-wrap");
   var artifactListEl = document.getElementById("artifact-list");
   var artifactTipEl = document.getElementById("artifact-tip");
@@ -3981,6 +4236,9 @@ _STUDIO_JS = r"""
       var byKind = {};
       arts.forEach(function (a) { byKind[a.kind] = a; });
 
+      var sidecars = arts.filter(function (a) {
+        return a.kind === "align_json" || a.kind === "sidecar_vtt";
+      });
       if (byKind.epub) {
         resultActionsEl.appendChild(makeDownloadBtn(byKind.epub, "Download EPUB", true));
       } else if (byKind.pickups_md) {
@@ -3994,6 +4252,29 @@ _STUDIO_JS = r"""
       }
       if (byKind.report_json) {
         resultActionsEl.appendChild(makeDownloadBtn(byKind.report_json, "Report JSON", false));
+      }
+      if (byKind.align_json) {
+        resultActionsEl.appendChild(makeDownloadBtn(byKind.align_json, "align.json", false));
+      }
+      if (completedSidecarsDrawer) {
+        completedSidecarsDrawer.innerHTML = "";
+        completedSidecarsDrawer.classList.add("hidden");
+        sidecars.forEach(function (art) {
+          completedSidecarsDrawer.appendChild(makeDownloadBtn(art, art.filename, false));
+        });
+      }
+      if (sidecars.length > 0 && completedSidecarsDrawer) {
+        var sidecarBtn = document.createElement("button");
+        sidecarBtn.type = "button";
+        sidecarBtn.className = "bar-btn";
+        sidecarBtn.setAttribute("aria-expanded", "false");
+        sidecarBtn.textContent = "Sidecars (" + sidecars.length + ")";
+        sidecarBtn.addEventListener("click", function () {
+          var isHidden = completedSidecarsDrawer.classList.toggle("hidden");
+          sidecarBtn.classList.toggle("is-active", !isHidden);
+          sidecarBtn.setAttribute("aria-expanded", String(!isHidden));
+        });
+        resultActionsEl.appendChild(sidecarBtn);
       }
 
       var logBtn = document.createElement("button");
@@ -4124,9 +4405,20 @@ _STUDIO_JS = r"""
     var langEl = document.getElementById("opt-language");
     var alignerEl = document.getElementById("opt-aligner");
     var pauseEl = document.getElementById("opt-pause");
+    var minConfEl = document.getElementById("opt-min-confidence");
     var skipEl = document.getElementById("opt-skip-doc");
     var batchEl = document.getElementById("opt-batch-size");
     var lowConfEl = document.getElementById("opt-low-conf");
+    var asrBackendEl = document.getElementById("opt-asr-backend");
+    var deviceEl = document.getElementById("opt-device");
+    var chaptersEl = document.getElementById("opt-chapters");
+    var audioFormatEl = document.getElementById("opt-audio-format");
+    var splitChaptersEl = document.getElementById("opt-split-chapters");
+    var maxTrackEl = document.getElementById("opt-max-track-minutes");
+    var highlightColorEl = document.getElementById("opt-highlight-color");
+    var narratorEl = document.getElementById("opt-narrator");
+    var maxTrackVal = maxTrackEl && maxTrackEl.value !== "" ? Number(maxTrackEl.value) : 45;
+    var minConfVal = minConfEl && minConfEl.value !== "" ? Number(minConfEl.value) : 0.75;
     return {
       mode: state.mode,
       input_mode: state.inputMode,
@@ -4138,15 +4430,136 @@ _STUDIO_JS = r"""
       granularity: state.granularity,
       preset: state.preset,
       accessibility_metadata: state.preset === "apple-books",
+      audio_format: audioFormatEl ? audioFormatEl.value : "auto",
+      split_chapters: splitChaptersEl ? splitChaptersEl.value : "auto",
+      max_track_minutes: maxTrackVal,
+      asr_backend: asrBackendEl ? asrBackendEl.value : "auto",
+      device: deviceEl ? deviceEl.value : "auto",
+      highlight_color: highlightColorEl ? highlightColorEl.value.trim() : "",
+      narrator: narratorEl ? narratorEl.value.trim() : "",
+      chapters: chaptersEl ? chaptersEl.value.trim() : "",
       proof_report: Boolean(proofEl && proofEl.checked),
       language: langEl ? langEl.value.trim() : "",
       aligner: state.aligner || (alignerEl ? alignerEl.value.trim() : ""),
       daw: state.daw,
       long_pause_seconds: Number((pauseEl && pauseEl.value) || 2.5),
+      min_confidence: minConfVal,
       skip_doc: skipEl ? skipEl.value.trim() : "",
       batch_size: Number((batchEl && batchEl.value) || 1),
       include_low_confidence: Boolean(lowConfEl && lowConfEl.checked)
     };
+  }
+
+  function showToolResult(el, text, isOk) {
+    if (!el) { return; }
+    el.textContent = text;
+    el.classList.remove("hidden", "is-ok", "is-err");
+    el.classList.add(isOk ? "is-ok" : "is-err");
+  }
+
+  function postJson(url, payload) {
+    return fetch(url, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-ReadAlign-Token": TOKEN
+      },
+      body: JSON.stringify(payload)
+    }).then(function (r) {
+      return r.json().then(function (data) { return { ok: r.ok, data: data }; });
+    });
+  }
+
+  var checkBtn = document.getElementById("tool-check-btn");
+  var checkResultEl = document.getElementById("tool-check-result");
+  if (checkBtn) {
+    checkBtn.addEventListener("click", function () {
+      var epubEl = document.getElementById("tool-check-epub");
+      var a11yEl = document.getElementById("tool-check-a11y");
+      var presetEl = document.getElementById("tool-check-preset");
+      checkBtn.disabled = true;
+      showToolResult(checkResultEl, "Checking EPUB...", true);
+      postJson("/api/check", {
+        epub_path: epubEl ? epubEl.value.trim() : "",
+        accessibility: Boolean(a11yEl && a11yEl.checked),
+        preset: presetEl ? presetEl.value : "standard"
+      })
+        .then(function (res) {
+          if (!res.ok) {
+            showToolResult(
+              checkResultEl,
+              (res.data && res.data.error) || "Check failed.",
+              false
+            );
+            return;
+          }
+          var d = res.data || {};
+          var errs = d.errors || [];
+          var warns = d.warnings || [];
+          var lines = [
+            "Result: " + (d.ok ? "OK" : "ISSUES FOUND"),
+            "Overlays: " + (d.overlays !== undefined ? d.overlays : "-") +
+              " | Sentences: " + (d.sentences !== undefined ? d.sentences : "-") +
+              (d.clips !== undefined ? " | Clips: " + d.clips : "")
+          ];
+          if (errs.length) { lines.push("Errors: " + errs.join("; ")); }
+          if (warns.length) { lines.push("Warnings: " + warns.join("; ")); }
+          showToolResult(checkResultEl, lines.join("\n"), Boolean(d.ok));
+        })
+        .catch(function (err) {
+          var msg = err && err.message ? err.message : "Request failed.";
+          showToolResult(checkResultEl, msg, false);
+        })
+        .then(function () { checkBtn.disabled = false; });
+    });
+  }
+
+  var patchBtn = document.getElementById("tool-patch-btn");
+  var patchResultEl = document.getElementById("tool-patch-result");
+  if (patchBtn) {
+    patchBtn.addEventListener("click", function () {
+      var epubEl = document.getElementById("tool-patch-epub");
+      var audioEl = document.getElementById("tool-patch-audio");
+      var alignEl = document.getElementById("tool-patch-align");
+      var outEl = document.getElementById("tool-patch-out");
+      var clipEl = document.getElementById("tool-patch-clip-times");
+      var opts = collectOptions();
+      patchBtn.disabled = true;
+      showToolResult(patchResultEl, "Patching EPUB...", true);
+      postJson("/api/patch", {
+        epub_path: epubEl ? epubEl.value.trim() : "",
+        audio_path: audioEl ? audioEl.value.trim() : "",
+        align_path: alignEl ? alignEl.value.trim() : "",
+        out_path: outEl ? outEl.value.trim() : "",
+        prefer_clip_times: Boolean(clipEl && clipEl.checked),
+        granularity: opts.granularity,
+        preset: opts.preset,
+        audio_format: opts.audio_format,
+        split_chapters: opts.split_chapters,
+        max_track_minutes: opts.max_track_minutes,
+        highlight_color: opts.highlight_color,
+        narrator: opts.narrator,
+        language: opts.language,
+        skip_doc: opts.skip_doc
+      })
+        .then(function (res) {
+          if (!res.ok) {
+            showToolResult(
+              patchResultEl,
+              (res.data && res.data.error) || "Patch failed.",
+              false
+            );
+            return;
+          }
+          var outPath = (res.data && res.data.output) || "";
+          showToolResult(patchResultEl, "Patched EPUB written:\n" + outPath, true);
+        })
+        .catch(function (err) {
+          var msg = err && err.message ? err.message : "Request failed.";
+          showToolResult(patchResultEl, msg, false);
+        })
+        .then(function () { patchBtn.disabled = false; });
+    });
   }
 
   function startJob() {
@@ -4514,6 +4927,77 @@ def render_studio_html(
         'value="1" min="1" max="32" step="1">'
         "</div>"
         "</div>\n"
+        '<div class="adv-pair-even">'
+        '<div class="field">'
+        '<label class="field-label" for="opt-asr-backend">ASR backend</label>'
+        '<div class="select-wrap">'
+        '<select id="opt-asr-backend" class="custom-select">'
+        '<option value="auto" selected>Auto</option>'
+        '<option value="faster-whisper">faster-whisper</option>'
+        '<option value="mlx">MLX (Apple Silicon)</option>'
+        "</select>"
+        f'{chevron_svg.format(cls="select-chevron")}'
+        "</div></div>"
+        '<div class="field">'
+        '<label class="field-label" for="opt-device">Device</label>'
+        '<div class="select-wrap">'
+        '<select id="opt-device" class="custom-select">'
+        '<option value="auto" selected>Auto</option>'
+        '<option value="cuda">CUDA GPU</option>'
+        '<option value="cpu">CPU</option>'
+        "</select>"
+        f'{chevron_svg.format(cls="select-chevron")}'
+        "</div></div>"
+        "</div>\n"
+        '<div class="adv-pair-even build-only">'
+        '<div class="field">'
+        '<label class="field-label" for="opt-audio-format">Audio format</label>'
+        '<div class="select-wrap">'
+        '<select id="opt-audio-format" class="custom-select">'
+        '<option value="auto" selected>Auto</option>'
+        '<option value="mp3">MP3</option>'
+        '<option value="aac">AAC (.m4a)</option>'
+        "</select>"
+        f'{chevron_svg.format(cls="select-chevron")}'
+        "</div></div>"
+        '<div class="field">'
+        '<label class="field-label" for="opt-split-chapters">Split chapters</label>'
+        '<div class="select-wrap">'
+        '<select id="opt-split-chapters" class="custom-select">'
+        '<option value="auto" selected>Auto</option>'
+        '<option value="always">Always</option>'
+        '<option value="never">Never</option>'
+        "</select>"
+        f'{chevron_svg.format(cls="select-chevron")}'
+        "</div></div>"
+        "</div>\n"
+        '<div class="adv-pair-even build-only">'
+        '<div class="field">'
+        '<label class="field-label" for="opt-max-track-minutes">Max track (min)</label>'
+        '<input type="number" id="opt-max-track-minutes" class="text-input text-input-mono" '
+        'value="45" min="0" step="1">'
+        "</div>"
+        '<div class="field">'
+        '<label class="field-label" for="opt-highlight-color">Highlight color</label>'
+        '<input type="text" id="opt-highlight-color" class="text-input text-input-mono" '
+        'placeholder="#ffe082">'
+        "</div>"
+        "</div>\n"
+        '<div class="field build-only">'
+        '<label class="field-label" for="opt-narrator">Narrator</label>'
+        '<input type="text" id="opt-narrator" class="text-input" '
+        'placeholder="media:narrator metadata">'
+        "</div>\n"
+        '<div class="field proof-only hidden">'
+        '<label class="field-label" for="opt-min-confidence">Min ASR confidence</label>'
+        '<input type="number" id="opt-min-confidence" class="text-input text-input-mono" '
+        'value="0.75" min="0" max="1" step="0.05">'
+        "</div>\n"
+        '<div class="field">'
+        '<label class="field-label" for="opt-chapters">Chapters JSON (optional)</label>'
+        '<input type="text" id="opt-chapters" class="text-input text-input-mono" '
+        'placeholder="/path/to/chapters.json">'
+        "</div>\n"
         '<div class="field build-only">'
         '<label class="field-label" for="opt-aligner">Forced aligner</label>'
         '<div class="select-wrap">'
@@ -4530,6 +5014,71 @@ def render_studio_html(
         '<input type="text" id="opt-skip-doc" class="text-input text-input-mono" '
         'placeholder="cover.xhtml, toc.xhtml">'
         "</div>\n"
+        "</div>\n"
+        "</details>\n"
+        "</section>\n"
+        '<section class="rail-sec" aria-label="Check and patch tools">\n'
+        '<details class="adv-drawer">\n'
+        '<summary><span class="sec-title">04 / CHECK &amp; PATCH</span>'
+        f'{chevron_svg.format(cls="adv-chevron")}</summary>\n'
+        '<div class="adv-body">\n'
+        '<span class="tool-heading">Check EPUB</span>\n'
+        '<div class="field">'
+        '<label class="field-label" for="tool-check-epub">EPUB path</label>'
+        '<input type="text" id="tool-check-epub" class="text-input text-input-mono" '
+        'placeholder="/path/to/readalong.epub">'
+        "</div>\n"
+        '<div class="adv-pair-even">'
+        '<div class="field">'
+        '<label class="field-label" for="tool-check-preset">Preset audit</label>'
+        '<div class="select-wrap">'
+        '<select id="tool-check-preset" class="custom-select">'
+        '<option value="standard" selected>Standard</option>'
+        '<option value="apple-books">Apple Books</option>'
+        "</select>"
+        f'{chevron_svg.format(cls="select-chevron")}'
+        "</div></div>"
+        '<label class="switch-row">'
+        '<span class="switch-copy"><span class="switch-title">A11y</span></span>'
+        '<span class="sw-control">'
+        '<input type="checkbox" class="sw-input" id="tool-check-a11y">'
+        '<span class="sw-track" aria-hidden="true"><span class="sw-thumb"></span></span>'
+        "</span></label>"
+        "</div>\n"
+        '<button type="button" class="ghost-btn" id="tool-check-btn">Check EPUB</button>\n'
+        '<pre class="tool-result hidden" id="tool-check-result" role="status"></pre>\n'
+        '<div class="tool-divider"></div>\n'
+        '<span class="tool-heading">Patch from align.json</span>\n'
+        '<div class="field">'
+        '<label class="field-label" for="tool-patch-epub">Source EPUB</label>'
+        '<input type="text" id="tool-patch-epub" class="text-input text-input-mono" '
+        'placeholder="/path/to/book.epub">'
+        "</div>\n"
+        '<div class="field">'
+        '<label class="field-label" for="tool-patch-audio">Audio file or folder</label>'
+        '<input type="text" id="tool-patch-audio" class="text-input text-input-mono" '
+        'placeholder="/path/to/audio">'
+        "</div>\n"
+        '<div class="field">'
+        '<label class="field-label" for="tool-patch-align">Edited align.json</label>'
+        '<input type="text" id="tool-patch-align" class="text-input text-input-mono" '
+        'placeholder="/path/to/align.json">'
+        "</div>\n"
+        '<div class="field">'
+        '<label class="field-label" for="tool-patch-out">Output EPUB (optional)</label>'
+        '<input type="text" id="tool-patch-out" class="text-input text-input-mono" '
+        'placeholder="Blank writes <stem>-patched.epub">'
+        "</div>\n"
+        '<label class="switch-row">'
+        '<span class="switch-copy">'
+        '<span class="switch-title">Use clip_begin / clip_end</span>'
+        "</span>"
+        '<span class="sw-control">'
+        '<input type="checkbox" class="sw-input" id="tool-patch-clip-times">'
+        '<span class="sw-track" aria-hidden="true"><span class="sw-thumb"></span></span>'
+        "</span></label>\n"
+        '<button type="button" class="ghost-btn" id="tool-patch-btn">Patch EPUB</button>\n'
+        '<pre class="tool-result hidden" id="tool-patch-result" role="status"></pre>\n'
         "</div>\n"
         "</details>\n"
         "</section>\n"
@@ -4625,6 +5174,7 @@ def render_studio_html(
         '<div class="result-actions" id="result-actions"></div>\n'
         "</div>\n"
         '<div class="completed-warning hidden" id="completed-warning" role="alert"></div>\n'
+        '<div class="sidecars-drawer hidden" id="completed-sidecars-drawer"></div>\n'
         '<div class="completed-log-drawer hidden" id="completed-log-drawer">'
         '<pre class="log-box" id="completed-log"></pre></div>\n'
         '<iframe id="workbench-frame" class="workbench-frame hidden" '
