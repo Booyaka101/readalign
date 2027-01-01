@@ -442,8 +442,21 @@ def diagnose_environment(*, cache_dir: str | None = None) -> dict[str, Any]:
         warnings.append("ffprobe is missing from PATH.")
     if ffmpeg_hint:
         hints.append(f"Install ffmpeg: {ffmpeg_hint}")
-    if not fw_installed:
+    mlx_installed = bool(
+        (extras.get("mlx") or {}).get("installed")
+        or (
+            accelerator.get("apple_silicon")
+            and (accelerator.get("mlx_whisper") or {}).get("installed")
+        )
+    )
+    asr_ready = fw_installed or mlx_installed
+    if not asr_ready:
         warnings.append("faster-whisper is not installed.")
+        hints.append("Install faster-whisper: pip install faster-whisper")
+    elif not fw_installed and mlx_installed and not accelerator.get("apple_silicon"):
+        warnings.append(
+            "faster-whisper is not installed (mlx-whisper only runs natively on Apple Silicon)."
+        )
         hints.append("Install faster-whisper: pip install faster-whisper")
     if accelerator.get("warning"):
         warnings.append(str(accelerator["warning"]))
@@ -453,7 +466,7 @@ def diagnose_environment(*, cache_dir: str | None = None) -> dict[str, Any]:
         warnings.append("epubcheck.jar found, but Java is missing from PATH.")
         hints.append(str(epubcheck["install_hint"]))
 
-    ready = bool(python_ok and ffmpeg_info["ok"] and ffprobe_info["ok"] and fw_installed)
+    ready = bool(python_ok and ffmpeg_info["ok"] and ffprobe_info["ok"] and asr_ready)
     return {
         "readalign_version": __version__,
         "ok": ready,
@@ -510,9 +523,12 @@ def format_doctor_report(info: dict[str, Any]) -> str:
             lines.append(f"  {tag:<10} {label:<15} not found on PATH")
 
     fw = info.get("faster_whisper", {})
-    fw_tag = _status_tag(bool(fw.get("installed")))
+    mlx_ready = bool((info.get("extras", {}).get("mlx") or {}).get("installed"))
+    fw_tag = _status_tag(bool(fw.get("installed")), optional=mlx_ready)
     if fw.get("installed"):
         lines.append(f"  {fw_tag:<10} faster-whisper  {fw.get('version') or 'installed'}")
+    elif mlx_ready:
+        lines.append(f"  {fw_tag:<10} faster-whisper  not installed (using mlx-whisper)")
     else:
         lines.append(f"  {fw_tag:<10} faster-whisper  not installed")
 

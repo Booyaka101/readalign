@@ -571,3 +571,98 @@ def test_transcribe_tracks_snaps_cached_transcripts_without_mutating_cache(monke
     second_words, second_info = run(tracks, cache)
     assert second_info["cached_tracks"] == 1
     assert abs(second_words[0].start - 2.0) <= 0.030
+
+
+def test_mlx_cache_key_ignores_vad_and_beam_size_and_logs_notice(monkeypatch, tmp_path):
+    import sys
+    from types import SimpleNamespace
+
+    from readalign import audio
+
+    track = one_track(tmp_path)[0]
+    track.wav_path = str(tmp_path / "part001.wav")
+    mlx_base = asr._cache_key(track, "mlx-tiny", None, True, 5, 3600.0, backend="mlx")
+    assert asr._cache_key(track, "mlx-tiny", None, False, 5, 3600.0, backend="mlx") == mlx_base
+    assert asr._cache_key(track, "mlx-tiny", None, True, 2, 3600.0, backend="mlx") == mlx_base
+    assert asr._cache_key(track, "mlx-tiny", None, False, 1, 3600.0, backend="mlx") == mlx_base
+
+    # faster-whisper still differentiates vad and beam_size.
+    fw_base = asr._cache_key(track, "tiny", None, True, 5, 3600.0, backend="faster-whisper")
+    assert (
+        asr._cache_key(track, "tiny", None, False, 5, 3600.0, backend="faster-whisper") != fw_base
+    )
+    assert (
+        asr._cache_key(track, "tiny", None, True, 2, 3600.0, backend="faster-whisper") != fw_base
+    )
+
+    def fake_transcribe(arr, **kwargs):
+        return {
+            "language": "en",
+            "segments": [{"words": [{"word": "hi", "start": 0.0, "end": 0.2, "probability": 0.9}]}],
+        }
+
+    monkeypatch.setitem(sys.modules, "mlx_whisper", SimpleNamespace(transcribe=fake_transcribe))
+    monkeypatch.setattr(audio, "plan_windows", lambda t, max_s: [(0.0, t.duration)])
+    monkeypatch.setattr(asr, "read_wav_segment", lambda *_: [0.0])
+
+    logs: list[str] = []
+    cache = tmp_path / "mlx-cache"
+    _, first = asr.transcribe_tracks(
+        [track],
+        model_name="mlx-tiny",
+        backend="mlx",
+        vad=True,
+        beam_size=5,
+        cache_dir=str(cache),
+        log=logs.append,
+    )
+    assert first["cached_tracks"] == 0
+    assert not any("mlx backend ignores" in line for line in logs)
+
+    logs.clear()
+    _, second = asr.transcribe_tracks(
+        [track],
+        model_name="mlx-tiny",
+        backend="mlx",
+        vad=False,
+        beam_size=2,
+        cache_dir=str(cache),
+        log=logs.append,
+    )
+    assert second["cached_tracks"] == 1
+    notices = [line for line in logs if "mlx backend ignores" in line]
+    assert len(notices) == 1
+    assert "--no-vad" in notices[0]
+    assert "--beam-size=2" in notices[0]
+
+
+def test_run_windowed_track_does_not_mutate_settings_language(monkeypatch, tmp_path):
+    from readalign import audio
+
+    tracks = one_track(tmp_path)
+    tracks[0].wav_path = str(tmp_path / "part001.wav")
+    monkeypatch.setattr(audio, "plan_windows", lambda t, max_s: [(0.0, 5.0), (5.0, 10.0)])
+    monkeypatch.setattr(asr, "read_wav_segment", lambda *_: b"")
+
+    seen_langs: list[str | None] = []
+    callback_langs: list[str] = []
+    settings = asr._Settings("tiny", None, True, 5, 5.0, backend="mlx")
+
+    def fake_window(_audio, start, language):
+        seen_langs.append(language)
+        return [asr.Word("hi", start, start + 0.3, 0.9)], "es"
+
+    asr._run_windowed_track(
+        tracks[0],
+        1,
+        settings,
+        fake_window,
+        before=0.0,
+        total=10.0,
+        started=0.0,
+        log=lambda *_: None,
+        on_language=callback_langs.append,
+    )
+    assert settings.language is None
+    assert seen_langs == [None, "es"]
+    assert callback_langs == ["es"]

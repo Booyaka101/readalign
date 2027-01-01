@@ -689,3 +689,178 @@ def test_calibre_plugin_staging_extensions_and_exit_codes(tmp_path):
         assert plugin_action.classify_build_exit(3, missing)[0] == "error"
     finally:
         shutil.rmtree(staging, ignore_errors=True)
+
+
+def test_watch_root_single_epub_multi_audio_isolated_from_subfolders(tmp_path):
+    in_dir = tmp_path / "in"
+    out_dir = tmp_path / "out"
+
+    # Root has 1 EPUB + 2 non-matching direct audio files.
+    _touch(str(in_dir / "Root Book.epub"), b"root-epub")
+    _touch(str(in_dir / "track01.mp3"), b"root-t1")
+    _touch(str(in_dir / "track02.mp3"), b"root-t2")
+    # Unrelated subfolder book MUST remain isolated from Root Book's fingerprint and audio target.
+    sub_audio = _touch(str(in_dir / "Other Book" / "other.m4b"), b"other-audio-v1")
+    _touch(str(in_dir / "Other Book" / "other.epub"), b"other-epub")
+
+    built: list[tuple[str, str]] = []
+
+    def fake_build(job: batch.BatchJob):
+        built.append((job.book_id, job.audio))
+        _touch(job.out, b"ok")
+        return 0
+
+    first = watch.run_watch(
+        str(in_dir), str(out_dir), settle_seconds=0.0, once=True, build_fn=fake_build, log=None
+    )
+    assert sorted(first["processed"]) == ["other-book", "root-book"]
+    by_id = dict(built)
+    assert os.path.abspath(by_id["root-book"]) == os.path.abspath(str(in_dir))
+    assert os.path.abspath(by_id["other-book"]) == os.path.abspath(sub_audio)
+
+    # Touching the unrelated subfolder audio must NOT change Root Book's fingerprint.
+    _touch(sub_audio, b"other-audio-v2-changed")
+    second = watch.run_watch(
+        str(in_dir), str(out_dir), settle_seconds=0.0, once=True, build_fn=fake_build, log=None
+    )
+    assert second["processed"] == ["other-book"]
+    assert second["skipped"] == ["root-book"]
+
+    # Adding a direct root audio file DOES change Root Book's fingerprint.
+    _touch(str(in_dir / "track03.mp3"), b"root-t3")
+    third = watch.run_watch(
+        str(in_dir), str(out_dir), settle_seconds=0.0, once=True, build_fn=fake_build, log=None
+    )
+    assert third["processed"] == ["root-book"]
+    assert third["skipped"] == ["other-book"]
+
+
+def test_watch_root_single_epub_single_non_matching_audio(tmp_path):
+    in_dir = tmp_path / "in"
+    out_dir = tmp_path / "out"
+    _touch(str(in_dir / "Story.epub"), b"epub")
+    audio_path = _touch(str(in_dir / "narration-master.m4b"), b"audio")
+
+    built: list[tuple[str, str]] = []
+    res = watch.run_watch(
+        str(in_dir),
+        str(out_dir),
+        settle_seconds=0.0,
+        once=True,
+        build_fn=lambda job: (built.append((job.book_id, job.audio)), _touch(job.out, b"ok"), 0)[2],
+        log=None,
+    )
+    assert res["processed"] == ["story"]
+    assert os.path.abspath(built[0][1]) == os.path.abspath(audio_path)
+
+
+def test_watch_bounded_retries_and_retry_failed_flag(tmp_path):
+    in_dir = tmp_path / "in"
+    out_dir = tmp_path / "out"
+    _touch(str(in_dir / "flaky.epub"), b"epub")
+    _touch(str(in_dir / "flaky.mp3"), b"audio")
+
+    # Transient failure: fails twice, succeeds on the 3rd attempt (default max_retries=2).
+    attempts = 0
+
+    def transient_build(job: batch.BatchJob):
+        nonlocal attempts
+        attempts += 1
+        if attempts < 3:
+            return 1
+        _touch(job.out, b"ok")
+        return 0
+
+    r1 = watch.run_watch(
+        str(in_dir), str(out_dir), settle_seconds=0.0, once=True, build_fn=transient_build, log=None
+    )
+    assert r1["ok"] is False and r1["failed"][0]["failure_count"] == 1
+    r2 = watch.run_watch(
+        str(in_dir), str(out_dir), settle_seconds=0.0, once=True, build_fn=transient_build, log=None
+    )
+    assert r2["ok"] is False and r2["failed"][0]["failure_count"] == 2
+    r3 = watch.run_watch(
+        str(in_dir), str(out_dir), settle_seconds=0.0, once=True, build_fn=transient_build, log=None
+    )
+    assert r3["ok"] is True and r3["processed"] == ["flaky"]
+    assert attempts == 3
+
+    # Permanent failure stops after 1 + max_retries attempts, then resumes on retry_failed=True.
+    perm_in = tmp_path / "perm_in"
+    perm_out = tmp_path / "perm_out"
+    _touch(str(perm_in / "bad.epub"), b"epub")
+    _touch(str(perm_in / "bad.mp3"), b"audio")
+    perm_attempts = 0
+
+    def always_fail(job: batch.BatchJob):
+        nonlocal perm_attempts
+        perm_attempts += 1
+        return 1
+
+    for expected in (1, 2):
+        res = watch.run_watch(
+            str(perm_in),
+            str(perm_out),
+            settle_seconds=0.0,
+            once=True,
+            max_retries=1,
+            build_fn=always_fail,
+            log=None,
+        )
+        assert res["ok"] is False
+        assert res["failed"][0]["failure_count"] == expected
+    assert perm_attempts == 2
+
+    # Exhausted fingerprint is now skipped.
+    skipped_res = watch.run_watch(
+        str(perm_in),
+        str(perm_out),
+        settle_seconds=0.0,
+        once=True,
+        max_retries=1,
+        build_fn=always_fail,
+        log=None,
+    )
+    assert skipped_res["skipped"] == ["bad"]
+    assert skipped_res["failed"] == []
+    assert perm_attempts == 2
+
+    # retry_failed=True forces a retry even after exhaustion.
+    forced_res = watch.run_watch(
+        str(perm_in),
+        str(perm_out),
+        settle_seconds=0.0,
+        once=True,
+        max_retries=1,
+        retry_failed=True,
+        build_fn=always_fail,
+        log=None,
+    )
+    assert forced_res["failed"][0]["failure_count"] == 3
+    assert perm_attempts == 3
+
+
+def test_watch_cli_forwards_max_retries_and_retry_failed(tmp_path, monkeypatch):
+    seen: dict = {}
+
+    def fake_run_watch(in_dir, out_dir, **kwargs):
+        seen.update(kwargs)
+        return {"ok": True}
+
+    monkeypatch.setattr(watch, "run_watch", fake_run_watch)
+    args = cli.build_parser().parse_args(
+        [
+            "watch",
+            "--in",
+            str(tmp_path),
+            "--out",
+            str(tmp_path / "out"),
+            "--once",
+            "--max-retries",
+            "4",
+            "--retry-failed",
+        ]
+    )
+    assert cli.run_watch_cmd(args) == 0
+    assert seen["max_retries"] == 4
+    assert seen["retry_failed"] is True

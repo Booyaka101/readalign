@@ -1143,3 +1143,45 @@ def test_proof_html_word_granularity_embeds_word_timings_and_omits_in_sentence_m
         js_file.write_text(script_match.group(1), encoding="utf-8")
         proc = subprocess.run([node, "--check", str(js_file)], capture_output=True, text=True)
         assert proc.returncode == 0, proc.stderr
+
+
+def test_analyze_narration_emits_word_timings_by_default_and_respects_sentence_mode(tmp_path):
+    from readalign.errors import InputError
+
+    package, sentences, words, tracks, result = _prepared(tmp_path)
+    assert any(entry.word_timings for entry in result.timed)
+    doc_hrefs = {idx: doc.href for idx, doc in enumerate(package.docs)}
+
+    word_analysis = analyze_narration(sentences, words, result, tracks, doc_hrefs=doc_hrefs)
+    assert word_analysis["granularity"] == "word"
+    assert word_analysis["sentences"]
+    assert "w" in word_analysis["sentences"][0]
+    first_words = word_analysis["sentences"][0]["w"]
+    assert len(first_words) > 0
+    for triple in first_words:
+        assert len(triple) == 3
+        assert isinstance(triple[0], str)
+        assert triple[2] >= triple[1] >= 0.0
+
+    # write_proof_bundle preserves word granularity in proof.html payload.
+    report = _report(tmp_path, package, result, tracks)
+    bundle = write_proof_bundle(str(tmp_path / "word-bundle"), word_analysis, report=report)
+    bundle_html = Path(bundle["html"]).read_text(encoding="utf-8")
+    payload = json.loads(
+        re.search(
+            r'<script id="readalign-data" type="application/json">(.*?)</script>',
+            bundle_html,
+            re.DOTALL,
+        ).group(1)
+    )
+    assert payload["granularity"] == "word"
+    assert "w" in payload["sentences"][0]
+
+    sent_analysis = analyze_narration(
+        sentences, words, result, tracks, doc_hrefs=doc_hrefs, granularity="sentence"
+    )
+    assert sent_analysis["granularity"] == "sentence"
+    assert all("w" not in row for row in sent_analysis["sentences"])
+
+    with pytest.raises(InputError, match="granularity"):
+        analyze_narration(sentences, words, result, tracks, granularity="paragraph")

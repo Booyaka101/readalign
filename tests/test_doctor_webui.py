@@ -215,6 +215,77 @@ class TestDoctor:
         assert accel_cpu["device"] == "cpu"
         assert 'pip install "readalign[mlx]"' in (accel_cpu["install_hint"] or "")
 
+    def test_diagnose_environment_ready_with_mlx_only_on_apple_silicon(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        monkeypatch.setattr(
+            doctor,
+            "_probe_tool",
+            lambda name, timeout=5.0: {
+                "name": name,
+                "ok": True,
+                "path": f"/opt/homebrew/bin/{name}",
+                "version": "7.1",
+                "banner": f"{name} version 7.1",
+                "error": None,
+            },
+        )
+        monkeypatch.setattr(
+            doctor,
+            "_package_version",
+            lambda pkg, mod=None: (True, "0.4.3") if pkg == "mlx-whisper" else (False, None),
+        )
+        monkeypatch.setattr(doctor.sys, "platform", "darwin")
+        monkeypatch.setattr(doctor.platform, "machine", lambda: "arm64")
+        monkeypatch.setitem(
+            doctor.sys.modules,
+            "ctranslate2",
+            SimpleNamespace(__version__="4.6.0", get_cuda_device_count=lambda: 0),
+        )
+
+        info = doctor.diagnose_environment(cache_dir=str(tmp_path / "cache"))
+        assert info["ok"] is True
+        assert info["faster_whisper"]["installed"] is False
+        assert info["extras"]["mlx"]["installed"] is True
+        assert info["accelerator"]["device"] == "mlx"
+        assert not any("faster-whisper is not installed" in w for w in info["warnings"])
+        report = doctor.format_doctor_report(info)
+        assert "Ready to build and proof audiobooks." in report
+        assert "[optional]" in report
+        assert "using mlx-whisper" in report
+
+    def test_diagnose_environment_warns_mlx_only_on_non_apple_silicon(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        monkeypatch.setattr(
+            doctor,
+            "_probe_tool",
+            lambda name, timeout=5.0: {
+                "name": name,
+                "ok": True,
+                "path": f"/usr/bin/{name}",
+                "version": "7.1",
+                "banner": f"{name} version 7.1",
+                "error": None,
+            },
+        )
+        monkeypatch.setattr(
+            doctor,
+            "_package_version",
+            lambda pkg, mod=None: (True, "0.4.3") if pkg == "mlx-whisper" else (False, None),
+        )
+        monkeypatch.setattr(doctor.sys, "platform", "linux")
+        monkeypatch.setattr(doctor.platform, "machine", lambda: "x86_64")
+        monkeypatch.setitem(
+            doctor.sys.modules,
+            "ctranslate2",
+            SimpleNamespace(__version__="4.6.0", get_cuda_device_count=lambda: 0),
+        )
+
+        info = doctor.diagnose_environment(cache_dir=str(tmp_path / "cache"))
+        assert info["ok"] is True
+        assert any("Apple Silicon" in w for w in info["warnings"])
+
 
 # ---------------------------------------------------------------------------
 # webui.py unit tests (range parsing, host binding, JS syntax)
@@ -806,7 +877,7 @@ class TestLiveStudioServer:
         done = _wait_for_job(host, port, job_id)
         assert done["status"] == "succeeded"
         assert done["metrics"]["total_issues"] == 2
-        assert any("min_conf=0.0" in line for line in done["logs"])
+        assert any("min_conf=0.75" in line for line in done["logs"])
         kinds = {a["kind"] for a in done["artifacts"]}
         assert {"proof_html", "pickups_md", "pickups_csv", "markers", "report_json"} <= kinds
 
@@ -938,10 +1009,315 @@ class TestLiveStudioServer:
             assert p_opts.daw == "audition"
             assert p_opts.long_pause_seconds == pytest.approx(4.0)
             assert p_opts.include_low_confidence is True
-            assert p_opts.min_confidence == 0.0
+            assert p_opts.min_confidence == pytest.approx(0.75)
             assert p_opts.language == "fr"
             assert tuple(p_opts.skip_doc) == ("front.xhtml", "back.xhtml")
             assert p_opts.batch_size == 2
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            t.join(timeout=2)
+
+    def test_studio_advanced_options_sidecars_and_check_patch_endpoints(
+        self, tmp_path: Path
+    ) -> None:
+        captured: dict[str, object] = {}
+
+        def _capture_build(options, *, log=print):
+            captured["build"] = options
+            out_path = Path(options.out)
+            out_path.write_bytes(b"PK\x03\x04epub")
+            Path(options.report).write_text(json.dumps({"coverage": {}}), encoding="utf-8")
+            sidecars_dir = out_path.parent / f"{out_path.stem}-sidecars"
+            sidecars_dir.mkdir(parents=True, exist_ok=True)
+            (sidecars_dir / "align.json").write_text(
+                json.dumps({"version": 1, "alignment": []}), encoding="utf-8"
+            )
+            (sidecars_dir / "chapter1.vtt").write_text("WEBVTT\n\n", encoding="utf-8")
+            return BuildResult(
+                exit_code=0,
+                output=options.out,
+                report_path=options.report,
+                report={"coverage": {}},
+                ok=True,
+            )
+
+        def _capture_proof(options, *, log=print):
+            captured["proof"] = options
+            out_dir = Path(options.out_dir)
+            out_dir.mkdir(parents=True, exist_ok=True)
+            (out_dir / "proof.html").write_text("<html></html>", encoding="utf-8")
+            return {
+                "exit_code": 0,
+                "out_dir": str(out_dir),
+                "report_path": str(out_dir / "proof-report.json"),
+                "report": {"analysis": {"summary": {}}},
+                "ok": True,
+            }
+
+        def _capture_check(epub_path, *, probe_audio=True, accessibility=False, preset=None):
+            captured["check"] = {
+                "epub_path": epub_path,
+                "probe_audio": probe_audio,
+                "accessibility": accessibility,
+                "preset": preset,
+            }
+            return {"ok": True, "overlays": 2, "sentences": 18, "errors": [], "warnings": []}
+
+        def _capture_patch(options, *, log=print):
+            captured["patch"] = options
+            log("patching overlays")
+            return {"out": options.out, "matched_sentences": 18}
+
+        srv = webui.create_studio_server(
+            host="127.0.0.1",
+            port=0,
+            workspace_dir=str(tmp_path / "studio-parity"),
+            doctor_fn=_fake_doctor,
+            build_runner=_capture_build,
+            proof_runner=_capture_proof,
+            check_runner=_capture_check,
+            patch_runner=_capture_patch,
+        )
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            host, port = srv.bound_host, srv.bound_port
+            tok = {"X-ReadAlign-Token": srv.session_token, "Content-Type": "application/json"}
+
+            # Rendered HTML exposes all advanced option IDs and Check/Patch tools.
+            st_html, _, html_bytes = _http_request(host, port, "GET", "/")
+            assert st_html == 200
+            html_text = html_bytes.decode("utf-8")
+            for element_id in (
+                "opt-audio-format",
+                "opt-split-chapters",
+                "opt-max-track-minutes",
+                "opt-asr-backend",
+                "opt-device",
+                "opt-highlight-color",
+                "opt-narrator",
+                "opt-chapters",
+                "opt-min-confidence",
+                "tool-check-btn",
+                "tool-patch-btn",
+                "completed-sidecars-drawer",
+            ):
+                assert f'id="{element_id}"' in html_text
+            assert "04 / CHECK &amp; PATCH" in html_text
+
+            epub_file = tmp_path / "novel.epub"
+            audio_file = tmp_path / "novel.m4b"
+            chapters_file = tmp_path / "chapters.json"
+            align_file = tmp_path / "align.json"
+            epub_file.write_bytes(b"epub")
+            audio_file.write_bytes(b"audio")
+            chapters_file.write_text("[]", encoding="utf-8")
+            align_file.write_text("{}", encoding="utf-8")
+
+            # Build with all new advanced options + verify sidecar artifacts returned.
+            st_b, _, b_body = _http_request(
+                host,
+                port,
+                "POST",
+                "/api/jobs",
+                body=json.dumps(
+                    {
+                        "mode": "build",
+                        "input_mode": "local",
+                        "epub_path": str(epub_file),
+                        "audio_path": str(audio_file),
+                        "audio_format": "aac",
+                        "split_chapters": "always",
+                        "max_track_minutes": 30,
+                        "asr_backend": "mlx",
+                        "device": "cpu",
+                        "highlight_color": "#ffe082",
+                        "narrator": "Jane Reader",
+                        "chapters": str(chapters_file),
+                        "proof_report": False,
+                    }
+                ).encode(),
+                headers=tok,
+            )
+            assert st_b == 202
+            job_done = _wait_for_job(host, port, json.loads(b_body.decode())["id"])
+            assert job_done["status"] == "succeeded"
+            b_opts = captured["build"]
+            assert b_opts.audio_format == "aac"
+            assert b_opts.split_chapters == "always"
+            assert b_opts.max_track_minutes == pytest.approx(30.0)
+            assert b_opts.asr_backend == "mlx"
+            assert b_opts.device == "cpu"
+            assert b_opts.highlight_color == "#ffe082"
+            assert b_opts.narrator == "Jane Reader"
+            assert b_opts.chapters == str(chapters_file.resolve())
+
+            art_kinds = {a["kind"] for a in job_done["artifacts"]}
+            assert {"epub", "report_json", "align_json", "sidecar_vtt"} <= art_kinds
+            vtt_art = next(a for a in job_done["artifacts"] if a["kind"] == "sidecar_vtt")
+            st_vtt, _, vtt_data = _http_request(host, port, "GET", vtt_art["download_url"])
+            assert st_vtt == 200
+            assert vtt_data.startswith(b"WEBVTT")
+
+            # Proof preserves custom min_confidence even when include_low_confidence=True.
+            st_p, _, p_body = _http_request(
+                host,
+                port,
+                "POST",
+                "/api/jobs",
+                body=json.dumps(
+                    {
+                        "mode": "proof",
+                        "input_mode": "local",
+                        "epub_path": str(epub_file),
+                        "audio_path": str(audio_file),
+                        "asr_backend": "faster-whisper",
+                        "device": "cpu",
+                        "chapters": str(chapters_file),
+                        "min_confidence": 0.6,
+                        "include_low_confidence": True,
+                    }
+                ).encode(),
+                headers=tok,
+            )
+            assert st_p == 202
+            p_done = _wait_for_job(host, port, json.loads(p_body.decode())["id"])
+            assert p_done["status"] == "succeeded"
+            p_opts = captured["proof"]
+            assert p_opts.min_confidence == pytest.approx(0.6)
+            assert p_opts.include_low_confidence is True
+            assert p_opts.asr_backend == "faster-whisper"
+            assert p_opts.device == "cpu"
+            assert p_opts.chapters == str(chapters_file.resolve())
+
+            # Validation rejects unsafe highlight_color and missing chapters file.
+            st_bad_color, _, _ = _http_request(
+                host,
+                port,
+                "POST",
+                "/api/jobs",
+                body=json.dumps(
+                    {
+                        "mode": "build",
+                        "input_mode": "local",
+                        "epub_path": str(epub_file),
+                        "audio_path": str(audio_file),
+                        "highlight_color": "red;}",
+                    }
+                ).encode(),
+                headers=tok,
+            )
+            assert st_bad_color == 400
+            st_missing_ch, _, _ = _http_request(
+                host,
+                port,
+                "POST",
+                "/api/jobs",
+                body=json.dumps(
+                    {
+                        "mode": "build",
+                        "input_mode": "local",
+                        "epub_path": str(epub_file),
+                        "audio_path": str(audio_file),
+                        "chapters": str(tmp_path / "nope.json"),
+                    }
+                ).encode(),
+                headers=tok,
+            )
+            assert st_missing_ch == 400
+
+            # POST /api/check enforces CSRF and forwards options cleanly.
+            st_chk_csrf, _, _ = _http_request(
+                host,
+                port,
+                "POST",
+                "/api/check",
+                body=json.dumps({"epub_path": str(epub_file)}).encode(),
+                headers={"Content-Type": "application/json"},
+            )
+            assert st_chk_csrf == 403
+            st_chk, _, chk_body = _http_request(
+                host,
+                port,
+                "POST",
+                "/api/check",
+                body=json.dumps(
+                    {
+                        "epub_path": f'"{epub_file}"',
+                        "accessibility": True,
+                        "preset": "apple-books",
+                    }
+                ).encode(),
+                headers=tok,
+            )
+            assert st_chk == 200
+            assert json.loads(chk_body.decode())["ok"] is True
+            assert captured["check"] == {
+                "epub_path": str(epub_file.resolve()),
+                "probe_audio": True,
+                "accessibility": True,
+                "preset": "apple-books",
+            }
+
+            # POST /api/patch enforces CSRF, rejects bad CSS, and forwards PatchOptions.
+            st_pat_csrf, _, _ = _http_request(
+                host,
+                port,
+                "POST",
+                "/api/patch",
+                body=b"{}",
+                headers={"Content-Type": "application/json"},
+            )
+            assert st_pat_csrf == 403
+            st_pat_bad, _, _ = _http_request(
+                host,
+                port,
+                "POST",
+                "/api/patch",
+                body=json.dumps(
+                    {
+                        "epub_path": str(epub_file),
+                        "audio_path": str(audio_file),
+                        "align_path": str(align_file),
+                        "highlight_color": "red;}",
+                    }
+                ).encode(),
+                headers=tok,
+            )
+            assert st_pat_bad == 400
+            st_pat, _, pat_body = _http_request(
+                host,
+                port,
+                "POST",
+                "/api/patch",
+                body=json.dumps(
+                    {
+                        "epub_path": str(epub_file),
+                        "audio_path": str(audio_file),
+                        "align_path": str(align_file),
+                        "audio_format": "mp3",
+                        "split_chapters": "never",
+                        "granularity": "word",
+                        "highlight_color": "#cfe5ff",
+                        "narrator": "Narrator Two",
+                        "prefer_clip_times": True,
+                    }
+                ).encode(),
+                headers=tok,
+            )
+            assert st_pat == 200
+            pat_data = json.loads(pat_body.decode())
+            assert pat_data["ok"] is True
+            assert pat_data["output"] == str((tmp_path / "novel-patched.epub").resolve())
+            assert pat_data["logs"] == ["patching overlays"]
+            patch_opts = captured["patch"]
+            assert patch_opts.audio_format == "mp3"
+            assert patch_opts.split_chapters == "never"
+            assert patch_opts.granularity == "word"
+            assert patch_opts.highlight_color == "#cfe5ff"
+            assert patch_opts.narrator == "Narrator Two"
+            assert patch_opts.prefer_clip_times is True
         finally:
             srv.shutdown()
             srv.server_close()

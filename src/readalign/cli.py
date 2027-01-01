@@ -241,6 +241,10 @@ def build_parser() -> argparse.ArgumentParser:
                        help="scan once, process settled pairs, and exit")
     watch.add_argument("--state", default=None, metavar="PATH",
                        help="path to watch state JSON file")
+    watch.add_argument("--max-retries", type=int, default=2, metavar="N",
+                       help="retry failed builds up to N times before skipping (default: 2)")
+    watch.add_argument("--retry-failed", action="store_true", default=False,
+                       help="retry previously failed pairs even if max retries were reached")
     _add_build_passthrough_options(watch)
 
     ui = subparsers.add_parser(
@@ -1258,6 +1262,7 @@ def run_proof(args) -> int:
             min_confidence=args.min_confidence,
             doc_hrefs=doc_hrefs,
             language=effective_language,
+            granularity="word",
         )
         bundle = write_proof_bundle(
             out_dir,
@@ -1381,6 +1386,8 @@ def run_watch_cmd(args) -> int:
         poll_seconds=args.poll,
         settle_seconds=args.settle,
         once=args.once,
+        max_retries=getattr(args, "max_retries", 2),
+        retry_failed=bool(getattr(args, "retry_failed", False)),
         build_fn=_build_fn_from_args(args, log),
         state_path=args.state,
         log=log,

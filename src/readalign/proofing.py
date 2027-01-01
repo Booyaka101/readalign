@@ -588,6 +588,7 @@ def analyze_narration(
     min_confidence: float = 0.75,
     doc_hrefs: dict[int, str] | None = None,
     language: str | None = None,
+    granularity: str = "word",
 ) -> dict:
     """Compare aligned sentences and ASR words to classify narration discrepancies.
 
@@ -596,6 +597,11 @@ def analyze_narration(
     confidence against ``min_confidence``, and skips pauses after headings as well as
     cross-file and cross-chapter pauses.
     """
+    resolved_granularity = str(granularity or "word").strip().lower()
+    if resolved_granularity not in {"sentence", "word"}:
+        raise InputError(
+            f"unknown proofing granularity '{granularity}': expected 'sentence' or 'word'"
+        )
     ordered_tracks = sorted(tracks, key=lambda item: (item.offset, item.index))
     track_by_index = {track.index: track for track in ordered_tracks}
     track_payload = [
@@ -614,6 +620,7 @@ def analyze_narration(
     if not result.timed or not ordered_tracks:
         return {
             "version": 1,
+            "granularity": resolved_granularity,
             "summary": {
                 "total_issues": 0,
                 "omission": 0,
@@ -765,6 +772,7 @@ def analyze_narration(
     low_asr_count = sum(1 for issue in issues if issue.get("low_asr_confidence"))
     return {
         "version": 1,
+        "granularity": resolved_granularity,
         "summary": {
             "total_issues": len(issues),
             "omission": counts.get("omission", 0),
@@ -779,7 +787,9 @@ def analyze_narration(
         },
         "issues": issues,
         "tracks": track_payload,
-        "sentences": _collect_readalong_sentences(result, ordered_tracks, doc_hrefs),
+        "sentences": _collect_readalong_sentences(
+            result, ordered_tracks, doc_hrefs, granularity=resolved_granularity
+        ),
     }
 
 
@@ -3936,6 +3946,13 @@ def write_proof_bundle(
         resolved_audio = audio_sources
 
     resolved_sentences = sentences if sentences is not None else analysis.get("sentences")
+    inferred_granularity = analysis.get("granularity")
+    if (
+        not inferred_granularity
+        and resolved_sentences
+        and any(s.get("w") for s in resolved_sentences)
+    ):
+        inferred_granularity = "word"
     write_text(json_path, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
     write_text(
         md_path,
@@ -3960,6 +3977,7 @@ def write_proof_bundle(
             track_time_offsets=track_time_offsets or None,
             trusted_file_uris=trusted_file_uris,
             sentences=resolved_sentences,
+            granularity=inferred_granularity,
         ),
     )
 

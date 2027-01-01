@@ -190,29 +190,44 @@ class _Settings:
 
 
 def _run_windowed_track(
-    track, count, settings, transcribe_window, *, before, total, started, log, label=""
+    track,
+    count,
+    settings,
+    transcribe_window,
+    *,
+    before,
+    total,
+    started,
+    log,
+    label="",
+    on_language=None,
 ) -> list[Word]:
-    """Iterate windows of ``track``, calling ``transcribe_window(audio, start)`` per window."""
+    """Iterate windows of ``track``, calling ``transcribe_window(audio, start, language)``."""
     from .audio import plan_windows
 
     words: list[Word] = []
+    effective_language = settings.language
     windows = plan_windows(track, settings.window_seconds)
     for window_index, (start, end) in enumerate(windows, start=1):
         audio = read_wav_segment(track.wav_path, start, end)
         suffix = f" window {window_index}/{len(windows)}" if len(windows) > 1 else ""
         log(f"  [{track.index}/{count}] {os.path.basename(track.source)}{suffix}: "
             f"transcribing {_hms(end - start)}{label}")
-        window_words, detected = transcribe_window(audio, start)
+        window_words, detected = transcribe_window(audio, start, effective_language)
         words.extend(window_words)
-        if isinstance(detected, str) and detected:
-            settings.language = settings.language or detected
+        if isinstance(detected, str) and detected and not effective_language:
+            effective_language = detected
+            if on_language is not None:
+                on_language(detected)
         elapsed = time.monotonic() - started
         log(f"      {len(words)} words so far, {_hms(before + end)}/{_hms(total)} "
             f"audio in {_hms(elapsed)} ({(before + end) / max(elapsed, 0.001):.1f}x realtime)")
     return words
 
 
-def _transcribe_track(model, track, count, settings, *, before, total, started, log) -> list[Word]:
+def _transcribe_track(
+    model, track, count, settings, *, before, total, started, log, on_language=None
+) -> list[Word]:
     """Transcribe one track, in windows, returning words relative to the start of that track."""
     kwargs = {
         "language": settings.language,
@@ -224,8 +239,8 @@ def _transcribe_track(model, track, count, settings, *, before, total, started, 
     if settings.batch_size > 1:
         kwargs["batch_size"] = settings.batch_size
 
-    def _window(audio, start):
-        kwargs["language"] = settings.language
+    def _window(audio, start, language):
+        kwargs["language"] = language
         segments, detected = model.transcribe(audio, **kwargs)
         cleaned = [
             item
@@ -238,20 +253,28 @@ def _transcribe_track(model, track, count, settings, *, before, total, started, 
         return cleaned, detected.language
 
     return _run_windowed_track(
-        track, count, settings, _window, before=before, total=total, started=started, log=log
+        track,
+        count,
+        settings,
+        _window,
+        before=before,
+        total=total,
+        started=started,
+        log=log,
+        on_language=on_language,
     )
 
 
 def _transcribe_track_mlx(
-    mlx_module, track, count, settings, *, before, total, started, log
+    mlx_module, track, count, settings, *, before, total, started, log, on_language=None
 ) -> list[Word]:
     """Transcribe one track with ``mlx_whisper``, returning track-relative words."""
 
-    def _window(audio, start):
+    def _window(audio, start, language):
         result = mlx_module.transcribe(
             audio,
             path_or_hf_repo=settings.model_name,
-            language=settings.language,
+            language=language,
             word_timestamps=True,
             condition_on_previous_text=False,
         )
@@ -275,8 +298,16 @@ def _transcribe_track_mlx(
         return cleaned, detected
 
     return _run_windowed_track(
-        track, count, settings, _window,
-        before=before, total=total, started=started, log=log, label=" (mlx)",
+        track,
+        count,
+        settings,
+        _window,
+        before=before,
+        total=total,
+        started=started,
+        log=log,
+        label=" (mlx)",
+        on_language=on_language,
     )
 
 
@@ -289,9 +320,11 @@ def _cache_key(
     with open(track.path, "rb") as handle:
         for chunk in iter(lambda: handle.read(1 << 20), b""):
             digest.update(chunk)
+    norm_vad = None if backend == "mlx" else vad
+    norm_beam_size = None if backend == "mlx" else beam_size
     settings: dict = {
-        "version": 2, "model": model, "language": language, "vad": vad,
-        "beam_size": beam_size, "window_seconds": window_seconds,
+        "version": 2, "model": model, "language": language, "vad": norm_vad,
+        "beam_size": norm_beam_size, "window_seconds": window_seconds,
         "duration": track.duration,
         "chapters": [(chapter.start, chapter.end) for chapter in track.chapters],
     }
@@ -612,6 +645,13 @@ def transcribe_tracks(
         resolved_device, compute_type = "mlx", "mlx"
         can_fall_back = False
         effective_batch_size = 1
+        ignored: list[str] = []
+        if not vad:
+            ignored.append("--no-vad")
+        if beam_size != 5:
+            ignored.append(f"--beam-size={beam_size}")
+        if ignored:
+            log(f"  note: mlx backend ignores {', '.join(ignored)}.")
     else:
         resolved_device, compute_type = pick_device(device)
         can_fall_back = resolved_device == "cuda" and device != "cuda"
@@ -621,10 +661,7 @@ def transcribe_tracks(
         batched_fallback = "batched Whisper requires VAD (--no-vad disables VAD)"
         log(f"  warning: {batched_fallback}; falling back to batch_size=1.")
         effective_batch_size = 1
-    settings = _Settings(
-        model_name, language, vad, beam_size, window_seconds,
-        backend=resolved_backend, batch_size=effective_batch_size,
-    )
+    effective_language = language
     words: list[Word] = []
     model = None
     info: dict = {
@@ -638,10 +675,15 @@ def transcribe_tracks(
     audio_total = sum(track.duration for track in tracks) or 1.0
     done = 0.0
 
+    def _record_detected(detected_lang: str) -> None:
+        nonlocal effective_language
+        if isinstance(detected_lang, str) and detected_lang and not effective_language:
+            effective_language = detected_lang
+
     for track in tracks:
         key = (
             _cache_key(
-                track, model_name, settings.language, vad, beam_size, window_seconds,
+                track, model_name, effective_language, vad, beam_size, window_seconds,
                 backend=resolved_backend, batch_size=effective_batch_size,
             )
             if cache_dir
@@ -652,7 +694,8 @@ def transcribe_tracks(
             cached_words, cached_language = cached
             log(f"  [{track.index}/{len(tracks)}] {os.path.basename(track.source)}: "
                 f"{len(cached_words)} words from cache")
-            settings.language = settings.language or cached_language
+            if cached_language:
+                _record_detected(cached_language)
             snapped_words = _snap_track_words(cached_words, track)
             words.extend(
                 Word(w.text, w.start + track.offset, w.end + track.offset, w.probability)
@@ -662,13 +705,18 @@ def transcribe_tracks(
             done += track.duration
             continue
 
+        track_settings = _Settings(
+            model_name, effective_language, vad, beam_size, window_seconds,
+            backend=resolved_backend, batch_size=effective_batch_size,
+        )
         if resolved_backend == "mlx":
             if model is None:
                 log(f"  loading mlx-whisper model '{model_name}'")
                 model = _import_mlx_whisper()
             track_words = _transcribe_track_mlx(
-                model, track, len(tracks), settings,
+                model, track, len(tracks), track_settings,
                 before=done, total=audio_total, started=started, log=log,
+                on_language=_record_detected,
             )
         else:
             while True:
@@ -680,13 +728,15 @@ def transcribe_tracks(
                         model, actual_batch, fallback = _maybe_batch_pipeline(
                             base_model, effective_batch_size, log
                         )
-                        settings.batch_size = actual_batch
+                        effective_batch_size = actual_batch
+                        track_settings.batch_size = actual_batch
                         info["batch_size"] = actual_batch
                         if fallback is not None:
                             info["batched_fallback"] = fallback
                     track_words = _transcribe_track(
-                        model, track, len(tracks), settings,
+                        model, track, len(tracks), track_settings,
                         before=done, total=audio_total, started=started, log=log,
+                        on_language=_record_detected,
                     )
                     break
                 except (DependencyError, RuntimeError) as exc:
@@ -705,7 +755,9 @@ def transcribe_tracks(
                     resolved_device, compute_type = "cpu", "int8"
                     info["device"], info["compute_type"] = resolved_device, compute_type
                     info["cuda_fallback"] = str(exc)
-        _store_cached(cache_dir, key, track_words, settings.language, log=log)
+        if track_settings.language:
+            _record_detected(track_settings.language)
+        _store_cached(cache_dir, key, track_words, effective_language, log=log)
         snapped_words = _snap_track_words(track_words, track)
         words.extend(
             Word(w.text, w.start + track.offset, w.end + track.offset, w.probability)
@@ -714,7 +766,7 @@ def transcribe_tracks(
         done += track.duration
 
     words.sort(key=lambda word: (word.start, word.end))
-    info["language"] = settings.language
+    info["language"] = effective_language
     info["words"] = len(words)
     info["seconds"] = round(time.monotonic() - started, 1)
     return words, info
