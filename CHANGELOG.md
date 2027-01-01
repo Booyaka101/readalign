@@ -1,5 +1,32 @@
 # Changelog
 
+## 1.8.0 - 2027-01-01
+
+- Fixed: Studio (`readalign ui`) preserves `min_confidence` (default `0.75`) when
+  `include_low_confidence` is enabled instead of overwriting it to `0.0`, so low-ASR-confidence
+  items remain tagged in `proof.html` and `pickups.md` while included in exports.
+- Fixed: `analyze_narration()` now accepts `granularity` (default `"word"`) and forwards it to
+  `_collect_readalong_sentences()`, so `readalign proof` emits word-level `row["w"]` Read-Along
+  highlight triples in `proof-report.json` and `proof.html` when word timings exist.
+- Fixed: `readalign doctor` treats ASR as ready when either `faster-whisper` or `mlx-whisper` is
+  installed, avoiding false `ok: false` reports and missing-`faster-whisper` warnings on Apple
+  Silicon setups running MLX (non-Apple-Silicon hosts without `faster-whisper` still warn).
+- Fixed: `_run_windowed_track()` keeps `settings.language` immutable across multi-window and
+  multi-track runs using a local `effective_language` variable and `on_language` callback. MLX
+  cache keys now normalize ignored `vad` and `beam_size` settings to `None` so toggling those
+  flags does not cause spurious cache misses, and `transcribe_tracks()` logs a single notice when
+  `--no-vad` or a non-default `--beam-size` is passed with MLX.
+- Fixed: `readalign watch` pairs a single root-level `.epub` with direct root audio files
+  (scoping `_files_for_target` strictly to direct root files so unrelated per-book subfolders
+  under `--in` are never pulled into its fingerprint or audio target) while keeping stem pairing
+  when multiple root EPUBs exist. Failed builds now track `failure_count` and support bounded
+  retries via `--max-retries` (default `2`) plus `--retry-failed` to retry exhausted pairs.
+- New: Studio (`readalign ui`) exposes `audio_format`, `split_chapters`, `max_track_minutes`,
+  `asr_backend`, `device`, `highlight_color`, `narrator`, `chapters`, and `min_confidence` in
+  `03 / ADVANCED`, surfaces generated `<stem>-readalong-sidecars/` files (`align.json` and `.vtt`)
+  in build artifacts with a collapsible sidecars strip, and adds CSRF-protected `POST /api/check`
+  and `POST /api/patch` endpoints alongside the `04 / CHECK & PATCH` rail tools.
+
 ## 1.7.0 - 2026-12-22
 
 - New: built-in pure-NumPy acoustic speech-onset snapping (`readalign.audio.compute_rms_envelope`

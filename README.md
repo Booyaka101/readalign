@@ -159,7 +159,7 @@ readalign build \
 Two minutes of audio is not worth spinning up a GPU for, hence `--device cpu`. Real output on a cold cache:
 
 ```text
-readalign 1.7.0
+readalign 1.8.0
 reading examples/aesop/aesop-two-fables.epub
   2 content documents, 18 sentences
 preparing 1 audio file(s)
@@ -330,13 +330,13 @@ Use a dedicated `--work-dir`: its `audio/partNNN.mp3`, `.m4a`, `.opus`, and `wav
 
 **Subcommand details and ecosystem integrations:**
 
-- **`readalign ui`**: local Studio Web Workbench (`--port`, default `8780`; `--no-open`; `--work-dir`) on `127.0.0.1` for drag-and-drop Build and Proof jobs, live doctor status badges, presets, and Range-capable proof playback.
+- **`readalign ui`**: local Studio Web Workbench (`--port`, default `8780`; `--no-open`; `--work-dir`) on `127.0.0.1` for drag-and-drop Build and Proof jobs, live doctor status badges, presets, advanced options (`audio_format`, `split_chapters`, `max_track_minutes`, `asr_backend`, `device`, `highlight_color`, `narrator`, `chapters`, `min_confidence`), sidecar downloads (`align.json` and `.vtt`), built-in `Check EPUB` and `Patch from align.json` tools (`POST /api/check`, `POST /api/patch`), and Range-capable proof playback.
 - **`readalign doctor`**: checks Python, `ffmpeg`/`ffprobe`, CUDA/MLX/CPU acceleration, `faster-whisper`, optional extras, `epubcheck`, and transcript cache (`--json` for scripts).
 - **`readalign view <proof.html>`**: serves an existing proof report over a Range-capable loopback HTTP server (`--port`, default `0` for a free port; `--no-open`) for clean audio seeking.
 - **`readalign patch`**: rebuilds overlays from an existing `align.json` without re-running ASR: `readalign patch --epub book.epub --audio audio/ --align align.json` (`--out` defaults to `<epub-stem>-patched.epub`; accepts `--granularity`, `--audio-format`, `--highlight-color`, `--highlight-css`, `--accessibility-metadata`, `--preset`, `--skip-doc`, `--language`, and `--use-clip-times` when editing `clip_begin`/`clip_end` instead of `start`/`end`).
 - **`readalign proof`**: writes the Editorial Studio Proofing & Read-Along Workbench (`proof.html`), `proof-report.json`, `pickups.md`, `pickups.csv`, and DAW markers (`--daw reaper|audition|protools`) into `--out-dir` (defaults to `<epub-stem>-proof` with positional shorthand `readalign proof book.epub audiobook.m4b`). Pass `--open` to serve immediately, or `--include-low-confidence` to include low-ASR-confidence guesses in pickup sheets and DAW markers (hidden from exports by default; always kept in `proof-report.json` and toggleable in `proof.html`). Includes global token-stream diffing, compound/hyphenation and heading-pause suppression, warm light/dark themes, Read-Along live view, clip/continuous transport, keyboard shortcuts, and client-side triage exports.
 - **`readalign batch`**: discovers and builds pairs from `--library`, `--ebooks` + `--audiobooks`, or `--manifest` into `--out` with `--resume`/`--no-resume`, `--fail-fast`, and `--summary`, forwarding build flags (use bare `--proof-report` for per-book HTML reports).
-- **`readalign watch`**: polls `--in` for settled EPUB + audio pairs (including nested folders) and builds them into `--out` (`--poll`, `--settle`, `--once`, `--state`, plus build flags; bare `--proof-report` only).
+- **`readalign watch`**: polls `--in` for settled EPUB + audio pairs (nested book folders, multi-book root stem pairs, and single root EPUB + direct root audio isolated from subfolders) and builds them into `--out` (`--poll`, `--settle`, `--once`, `--state`, `--max-retries` default `2`, `--retry-failed`, plus build flags; bare `--proof-report` only).
 - **Document controls**: skip front/back matter with repeatable `--skip-doc PATTERN` (unmatched patterns warn), pin chapters to audio tracks or time windows with `--chapters map.json`, and extract text from fixed-layout EPUBs.
 - **Python API**: import `BuildOptions`, `BuildResult`, `PatchOptions`, `ProofOptions`, `build_book`, `check_book`, `patch_book`, `proof_book`, `batch_build`, `diagnose_environment`, and `format_doctor_report` directly from `readalign`.
 - **Docker watch folder**: `Dockerfile` and `docker-compose.yml` run `readalign watch` against `/in`, `/out`, and `/cache`.
