@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.8.1 - 2027-01-02
+
+- Changed: upgraded the proofing report (`proof.html`) and Studio Web Workbench (`readalign ui`)
+  to the Booyaka Instrument v3 design system (Pure Paper light, Crisp Obsidian dark, Signal
+  Terracotta accent, `--surface-2` elevation, translucent hairline borders, `color-scheme`
+  metadata, and zero CDN requests).
+- Changed: added `:focus-visible` outlines, custom SVG select chevrons across all `<select>`
+  controls, flat neutral disabled button styling (`opacity: 1`), a coverage mini-meter in
+  `proof.html`, and `--on-accent` text contrast on active Read-Along words in dark mode.
+- New: added a `?` keyboard shortcuts popover in Studio (`Ctrl+Enter`, `?`, `Esc`) matching the
+  proofing report.
+
 ## 1.8.0 - 2027-01-01
 
 - Fixed: Studio (`readalign ui`) preserves `min_confidence` (default `0.75`) when
