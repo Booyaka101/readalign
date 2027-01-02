@@ -578,11 +578,14 @@ class TestLiveStudioServer:
         assert headers["x-content-type-options"] == "nosniff"
         html_text = body.decode("utf-8")
 
-        # Booyaka Instrument Warm Stone / Matte Carbon + Signal Terracotta tokens, zero CDN
-        assert "#f6f5f0" in html_text
-        assert "#111110" in html_text
-        assert "#c24d2c" in html_text
-        assert "#e06c47" in html_text
+        # Booyaka Instrument v3 Pure Paper / Crisp Obsidian + Signal Terracotta tokens, zero CDN
+        assert "#f8f8f9" in html_text
+        assert "#0c0c0d" in html_text
+        assert "#d94e2a" in html_text
+        assert "#f06a43" in html_text
+        assert "--surface-2" in html_text
+        assert "--shadow-sm" in html_text
+        assert "--shadow-md" in html_text
         assert "accent-color: var(--accent)" in html_text
         assert "#0f172a" not in html_text.lower()
         assert "#1e293b" not in html_text.lower()
