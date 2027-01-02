@@ -2,7 +2,7 @@
   "title": "readalign",
   "repo_slug": "readalign",
   "category": "AUDIO / EPUB",
-  "meta_right": "v1.8.0 · PYTHON 3.11+ · AGPL-3.0",
+  "meta_right": "v1.8.1 · PYTHON 3.11+ · AGPL-3.0",
   "tagline": "Turn an audiobook and matching ebook you own into one conformant EPUB 3 with Media Overlays.",
   "schematic": "audio",
   "status": "ok",
@@ -14,7 +14,7 @@
   ],
   "buttons": [
     { "label": "INSTALL ON PYPI", "primary": true },
-    { "label": "RELEASE v1.8.0", "primary": false },
+    { "label": "RELEASE v1.8.1", "primary": false },
     { "label": "SPONSOR", "primary": false }
   ],
   "pipeline": [
