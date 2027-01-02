@@ -900,9 +900,10 @@ def test_proof_html_theme_toggle_triage_and_exports_syntax_valid(tmp_path):
     package, _, _, tracks, result = _prepared(tmp_path)
     report = _report(tmp_path, package, result, tracks)
     page = build_proof_html(report, [], audio_sources={1: "audio/p1.mp3"})
-    # Booyaka Instrument Warm Stone / Matte Carbon + Signal Terracotta tokens
-    assert "#f6f5f0" in page and "#111110" in page
-    assert "#c24d2c" in page and "#e06c47" in page
+    # Booyaka Instrument v3 Pure Paper / Crisp Obsidian + Signal Terracotta tokens
+    assert "#f8f8f9" in page and "#0c0c0d" in page
+    assert "#d94e2a" in page and "#f06a43" in page
+    assert "--surface-2" in page and "--shadow-sm" in page and "--shadow-md" in page
     assert "accent-color: var(--accent)" in page
     assert "#0f172a" not in page.lower() and "#1e293b" not in page.lower()
     assert "booyaka:theme" in page
